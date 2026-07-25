@@ -8,8 +8,9 @@ use bitcoin::hashes::Hash;
 use clap::Parser;
 use ldk_server_client::client::LdkServerClient;
 use ldk_server_client::ldk_server_grpc::api::{
-    Bolt11ReceiveRequest, Bolt11SendRequest, GetBalancesRequest, GetNodeInfoRequest,
-    GetPaymentDetailsRequest, ListPaymentsRequest, SpontaneousSendRequest,
+    Bolt11ReceiveRequest, Bolt11SendRequest, Bolt12ReceiveRequest, Bolt12SendRequest,
+    GetBalancesRequest, GetNodeInfoRequest, GetPaymentDetailsRequest, ListPaymentsRequest,
+    SpontaneousSendRequest,
 };
 use ldk_server_client::ldk_server_grpc::types::bolt11_invoice_description;
 use ldk_server_client::ldk_server_grpc::types::payment_kind;
@@ -30,6 +31,7 @@ use nostr::{
 };
 use nostr_sdk::{Client, RelayPoolNotification};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::HashSet;
 use std::fs::{create_dir_all, read, File, OpenOptions};
 use std::io::{BufReader, Write};
@@ -43,6 +45,7 @@ use tokio::sync::{oneshot, Mutex, RwLock};
 use tokio::{select, spawn};
 
 mod config;
+mod nwc321;
 mod payments;
 
 #[tokio::main]
@@ -142,9 +145,9 @@ async fn event_loop(
         client.connect().await;
 
         // broadcast info event
-        let content: String = methods(config)
+        let content: String = advertised_methods(config)
             .iter()
-            .map(|i| i.to_string())
+            .map(String::as_str)
             .collect::<Vec<_>>()
             .join(" ");
         if keys.sent_info_content.as_deref() != Some(content.as_str()) {
@@ -245,6 +248,37 @@ async fn handle_nwc_request(
         &keys.user_keys().public_key(),
         &event.content,
     )?;
+
+    let raw: Value = serde_json::from_str(&decrypted)?;
+    if let Some(method) = raw.get("method").and_then(Value::as_str).map(str::to_owned) {
+        if method == nwc321::PAY_METHOD || method == nwc321::RECEIVE_METHOD {
+            let request = match serde_json::from_value::<nwc321::Request>(raw) {
+                Ok(request) => request,
+                Err(error) => {
+                    let response = nwc321::Response::<Value>::error(
+                        if method == nwc321::PAY_METHOD {
+                            nwc321::PAY_METHOD
+                        } else {
+                            nwc321::RECEIVE_METHOD
+                        },
+                        "BAD_REQUEST",
+                        format!("invalid request: {error}"),
+                    );
+                    return send_nwc_response(
+                        serde_json::to_string(&response)?,
+                        &event,
+                        &keys,
+                        client,
+                        None,
+                    )
+                    .await;
+                }
+            };
+            return handle_nwc321_request(request, &event, &keys, &config, client, tracker, ldk)
+                .await;
+        }
+    }
+
     let req: Request = Request::from_json(&decrypted)?;
 
     debug!("Request params: {:?}", req.params);
@@ -591,11 +625,244 @@ async fn handle_nwc_params(
         }
     };
 
-    let encrypted = nip04::encrypt(
-        &keys.server_key,
-        &keys.user_keys().public_key(),
-        content.as_json(),
-    )?;
+    let content_json = if method == Method::GetInfo && content.error.is_none() {
+        let mut value = serde_json::to_value(&content)?;
+        value["result"]["methods"] = serde_json::to_value(advertised_methods(config))?;
+        serde_json::to_string(&value)?
+    } else {
+        content.as_json()
+    };
+
+    send_nwc_response(content_json, event, keys, client, d_tag).await
+}
+
+async fn handle_nwc321_request(
+    request: nwc321::Request,
+    event: &Event,
+    keys: &Nip47Keys,
+    config: &Config,
+    client: &Client,
+    tracker: Arc<Mutex<PaymentTracker>>,
+    ldk: LdkServerClient,
+) -> anyhow::Result<()> {
+    let content = match request {
+        nwc321::Request::Pay(request) => {
+            serde_json::to_string(&handle_nwc321_pay(request, config, tracker, ldk).await)?
+        }
+        nwc321::Request::Receive(request) => {
+            serde_json::to_string(&handle_nwc321_receive(request, ldk).await)?
+        }
+    };
+
+    send_nwc_response(content, event, keys, client, None).await
+}
+
+async fn handle_nwc321_pay(
+    request: nwc321::PayRequest,
+    config: &Config,
+    tracker: Arc<Mutex<PaymentTracker>>,
+    ldk: LdkServerClient,
+) -> nwc321::Response<nwc321::PayResponse> {
+    if config.recv_only() {
+        return nwc321::Response::error(nwc321::PAY_METHOD, "RESTRICTED", "Method not allowed.");
+    }
+
+    let node_info = match ldk.get_node_info(GetNodeInfoRequest {}).await {
+        Ok(node_info) => node_info,
+        Err(error) => {
+            return nwc321::Response::error(
+                nwc321::PAY_METHOD,
+                "INTERNAL",
+                format!("failed to get node network: {error}"),
+            );
+        }
+    };
+    let network = match bitcoin_network(node_info.network) {
+        Some(network) => network,
+        None => {
+            return nwc321::Response::error(
+                nwc321::PAY_METHOD,
+                "INTERNAL",
+                "LDK Server returned an unknown Bitcoin network",
+            );
+        }
+    };
+
+    let instruction = match nwc321::select_payment_instruction(request, network).await {
+        Ok(instruction) => instruction,
+        Err(error) => {
+            let code = match error.code {
+                nwc321::RequestErrorCode::BadRequest => "BAD_REQUEST",
+                nwc321::RequestErrorCode::UnsupportedPaymentInstruction => {
+                    "UNSUPPORTED_PAYMENT_INSTRUCTION"
+                }
+                nwc321::RequestErrorCode::UnsupportedNetwork => "UNSUPPORTED_NETWORK",
+            };
+            return nwc321::Response::error(nwc321::PAY_METHOD, code, error.message);
+        }
+    };
+
+    let amount_msat = instruction.amount_msat();
+    if let Some(message) = reserve_payment(config, &tracker, amount_msat).await {
+        return nwc321::Response::error(nwc321::PAY_METHOD, "QUOTA_EXCEEDED", message);
+    }
+
+    let instruction_type = instruction.instruction_type();
+    let created_at = Timestamp::now().as_secs();
+    let payment_id = match instruction {
+        nwc321::SelectedInstruction::Bolt11 {
+            invoice,
+            amount_msat,
+        } => {
+            let invoice_amount = invoice.amount_milli_satoshis();
+            ldk.bolt11_send(Bolt11SendRequest {
+                invoice: invoice.to_string(),
+                amount_msat: invoice_amount.is_none().then_some(amount_msat),
+                route_parameters: Some(default_route_parameters()),
+            })
+            .await
+            .map(|response| response.payment_id)
+        }
+        nwc321::SelectedInstruction::Bolt12 {
+            offer,
+            amount_msat,
+            payer_note,
+        } => ldk
+            .bolt12_send(Bolt12SendRequest {
+                offer,
+                amount_msat: Some(amount_msat),
+                quantity: None,
+                payer_note,
+                route_parameters: Some(default_route_parameters()),
+            })
+            .await
+            .map(|response| response.payment_id),
+    };
+
+    let payment_id = match payment_id {
+        Ok(payment_id) => payment_id,
+        Err(error) => {
+            tracker.lock().await.remove_payment(amount_msat);
+            return nwc321::Response::error(
+                nwc321::PAY_METHOD,
+                "PAYMENT_FAILED",
+                format!("failed to start payment: {error}"),
+            );
+        }
+    };
+
+    let payment = match wait_for_payment(&ldk, payment_id).await {
+        Ok(payment) => payment,
+        Err(error) => {
+            tracker.lock().await.remove_payment(amount_msat);
+            return nwc321::Response::error(
+                nwc321::PAY_METHOD,
+                "PAYMENT_FAILED",
+                format!("failed to get payment result: {error}"),
+            );
+        }
+    };
+
+    if payment_status(&payment) != Some(PaymentStatus::Succeeded) {
+        tracker.lock().await.remove_payment(amount_msat);
+        let message = match payment_status(&payment) {
+            Some(PaymentStatus::Failed) => "Payment failed",
+            _ => "Payment status remained pending",
+        };
+        return nwc321::Response::error(nwc321::PAY_METHOD, "PAYMENT_FAILED", message);
+    }
+
+    info!(
+        "paid BIP-321 {} instruction: {}",
+        instruction_type, payment.id
+    );
+    nwc321::Response::success(
+        nwc321::PAY_METHOD,
+        nwc321::PayResponse {
+            transaction_id: payment.id.clone(),
+            state: "settled",
+            instruction_type,
+            amount: payment.amount_msat.unwrap_or(amount_msat),
+            fees_paid: payment.fee_paid_msat.unwrap_or(0),
+            payment_hash: payment_hash(&payment),
+            preimage: payment_preimage(&payment),
+            created_at,
+            settled_at: Some(payment.latest_update_timestamp),
+        },
+    )
+}
+
+async fn handle_nwc321_receive(
+    request: nwc321::ReceiveRequest,
+    ldk: LdkServerClient,
+) -> nwc321::Response<nwc321::ReceiveResponse> {
+    if request.amount == Some(0) {
+        return nwc321::Response::error(
+            nwc321::RECEIVE_METHOD,
+            "BAD_REQUEST",
+            "amount must be greater than zero",
+        );
+    }
+
+    let response = match ldk
+        .bolt12_receive(Bolt12ReceiveRequest {
+            description: request.description.unwrap_or_default(),
+            amount_msat: request.amount,
+            expiry_secs: None,
+            quantity: None,
+        })
+        .await
+    {
+        Ok(response) => response,
+        Err(error) => {
+            return nwc321::Response::error(
+                nwc321::RECEIVE_METHOD,
+                "INTERNAL",
+                format!("failed to create BOLT12 offer: {error}"),
+            );
+        }
+    };
+
+    info!(
+        "Created BIP-321 payment URI for offer {}",
+        response.offer_id
+    );
+    nwc321::Response::success(
+        nwc321::RECEIVE_METHOD,
+        nwc321::ReceiveResponse {
+            bip321: nwc321::bip321_offer_uri(&response.offer),
+            transaction_id: None,
+        },
+    )
+}
+
+async fn reserve_payment(
+    config: &Config,
+    tracker: &Mutex<PaymentTracker>,
+    amount_msat: u64,
+) -> Option<&'static str> {
+    let mut tracker = tracker.lock().await;
+    if config.max_amount > 0 && amount_msat > config.max_amount.saturating_mul(1_000) {
+        Some("Payment amount too high.")
+    } else if config.daily_limit > 0
+        && tracker.sum_payments().saturating_add(amount_msat)
+            > config.daily_limit.saturating_mul(1_000)
+    {
+        Some("Daily limit exceeded.")
+    } else {
+        tracker.add_payment(amount_msat);
+        None
+    }
+}
+
+async fn send_nwc_response(
+    content: String,
+    event: &Event,
+    keys: &Nip47Keys,
+    client: &Client,
+    d_tag: Option<Tag>,
+) -> anyhow::Result<()> {
+    let encrypted = nip04::encrypt(&keys.server_key, &keys.user_keys().public_key(), content)?;
     let p_tag = Tag::public_key(event.pubkey);
     let e_tag = Tag::event(event.id);
     let tags = match d_tag {
@@ -823,8 +1090,29 @@ fn payment_preimage(payment: &Payment) -> Option<String> {
     }
 }
 
+fn payment_hash(payment: &Payment) -> Option<String> {
+    match payment.kind.as_ref().and_then(|kind| kind.kind.as_ref()) {
+        Some(payment_kind::Kind::Bolt11(bolt11)) => Some(bolt11.hash.clone()),
+        Some(payment_kind::Kind::Bolt12Offer(bolt12)) => bolt12.hash.clone(),
+        Some(payment_kind::Kind::Bolt12Refund(bolt12)) => bolt12.hash.clone(),
+        Some(payment_kind::Kind::Spontaneous(spontaneous)) => Some(spontaneous.hash.clone()),
+        _ => None,
+    }
+}
+
 fn payment_status(payment: &Payment) -> Option<PaymentStatus> {
     PaymentStatus::from_i32(payment.status)
+}
+
+fn bitcoin_network(network: i32) -> Option<bitcoin::Network> {
+    match LdkNetwork::from_i32(network) {
+        Some(LdkNetwork::Bitcoin) => Some(bitcoin::Network::Bitcoin),
+        Some(LdkNetwork::Testnet) => Some(bitcoin::Network::Testnet),
+        Some(LdkNetwork::Testnet4) => Some(bitcoin::Network::Testnet4),
+        Some(LdkNetwork::Signet) => Some(bitcoin::Network::Signet),
+        Some(LdkNetwork::Regtest) => Some(bitcoin::Network::Regtest),
+        None => None,
+    }
 }
 
 fn ldk_network_name(network: i32) -> String {
@@ -937,6 +1225,38 @@ fn methods(config: &Config) -> Vec<Method> {
     }
 }
 
+fn advertised_methods(config: &Config) -> Vec<String> {
+    let mut methods = methods(config)
+        .into_iter()
+        .map(|method| method.to_string())
+        .collect::<Vec<_>>();
+    if !config.recv_only() {
+        methods.push(nwc321::PAY_METHOD.to_string());
+    }
+    methods.push(nwc321::RECEIVE_METHOD.to_string());
+    methods
+}
+
 fn check_nwc_permissions(config: &Config, method: Method) -> bool {
     methods(config).contains(&method)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn advertises_nwc321_methods_according_to_permissions() {
+        let config = Config::try_parse_from(["nwc-ldk", "--relay", "wss://relay.example"]).unwrap();
+        let advertised = advertised_methods(&config);
+        assert!(advertised.contains(&nwc321::PAY_METHOD.to_string()));
+        assert!(advertised.contains(&nwc321::RECEIVE_METHOD.to_string()));
+
+        let recv_only =
+            Config::try_parse_from(["nwc-ldk", "--relay", "wss://relay.example", "--recv-only"])
+                .unwrap();
+        let advertised = advertised_methods(&recv_only);
+        assert!(!advertised.contains(&nwc321::PAY_METHOD.to_string()));
+        assert!(advertised.contains(&nwc321::RECEIVE_METHOD.to_string()));
+    }
 }

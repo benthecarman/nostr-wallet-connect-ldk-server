@@ -10,6 +10,7 @@ anyhow = "1.0.104"
 clap = { version = "4.6.4", features = ["derive"] }
 home = "0.5.12"
 bitcoin = { version = "0.32.102", features = ["rand", "rand-std"] }
+bitcoin-payment-instructions = "0.7.1"
 lightning-invoice = { version = "0.34.1", features = ["serde"] }
 nostr = { version = "0.44.5", features = ["nip47"] }
 nostr-sdk = { version = "0.44.1", features = ["nip47"] }

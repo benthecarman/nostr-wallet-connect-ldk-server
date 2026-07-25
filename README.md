@@ -19,3 +19,18 @@ This will print a wallet connect uri to the console. Scan this with your wallet 
 You may need to use a tool to turn the uri into a QR code.
 
 `--api-key` may be used instead of `--api-key-file`. Use `--recv-only` to advertise only receive-side NWC methods.
+
+## BIP-321 payments
+
+The server implements the draft NWC-321 `pay` and `receive` methods. The `pay`
+method accepts BIP-321 URIs with BOLT11 (`lightning`) or BOLT12 (`lno`)
+instructions. When the URI contains both instruction types, the method selects
+BOLT12.
+
+The `receive` method returns a BIP-321 URI that contains a BOLT12 offer. If
+`amount` is omitted, the offer accepts a variable amount.
+
+The `pay` method does not select on-chain instructions. The server rejects
+required proof-of-payment callbacks because it cannot safely open them. LDK
+Server does not expose BOLT12 payer proofs. Thus, the response does not contain
+`payer_proof`.
