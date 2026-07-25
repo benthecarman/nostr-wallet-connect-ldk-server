@@ -691,6 +691,7 @@ async fn pay_keysend(
             amount_msat: amount_msats,
             node_id: pubkey.to_string(),
             route_parameters: Some(default_route_parameters()),
+            custom_tlvs: Vec::new(),
         })
         .await?;
 
@@ -807,7 +808,6 @@ async fn find_payment_by_hash(
 fn payment_hash_matches(payment: &Payment, payment_hash: &str) -> bool {
     match payment.kind.as_ref().and_then(|kind| kind.kind.as_ref()) {
         Some(payment_kind::Kind::Bolt11(bolt11)) => bolt11.hash == payment_hash,
-        Some(payment_kind::Kind::Bolt11Jit(bolt11)) => bolt11.hash == payment_hash,
         Some(payment_kind::Kind::Spontaneous(spontaneous)) => spontaneous.hash == payment_hash,
         _ => false,
     }
@@ -816,7 +816,6 @@ fn payment_hash_matches(payment: &Payment, payment_hash: &str) -> bool {
 fn payment_preimage(payment: &Payment) -> Option<String> {
     match payment.kind.as_ref().and_then(|kind| kind.kind.as_ref()) {
         Some(payment_kind::Kind::Bolt11(bolt11)) => bolt11.preimage.clone(),
-        Some(payment_kind::Kind::Bolt11Jit(bolt11)) => bolt11.preimage.clone(),
         Some(payment_kind::Kind::Bolt12Offer(bolt12)) => bolt12.preimage.clone(),
         Some(payment_kind::Kind::Bolt12Refund(bolt12)) => bolt12.preimage.clone(),
         Some(payment_kind::Kind::Spontaneous(spontaneous)) => spontaneous.preimage.clone(),
