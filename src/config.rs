@@ -20,11 +20,11 @@ pub struct Config {
     /// Base URL of the LDK Server gRPC endpoint, without scheme
     pub ldk_server_url: String,
     #[clap(long)]
-    /// API key for LDK Server authentication
-    pub api_key: Option<String>,
+    /// Hex-encoded macaroon for LDK Server authentication
+    pub macaroon: Option<String>,
     #[clap(long)]
-    /// Path to file containing the LDK Server API key
-    api_key_file: Option<String>,
+    /// Path to file containing the hex-encoded LDK Server macaroon
+    macaroon_file: Option<String>,
     #[clap(long)]
     /// Path to the LDK Server TLS certificate file
     tls_cert_file: Option<String>,
@@ -34,17 +34,17 @@ pub struct Config {
 }
 
 impl Config {
-    pub fn api_key(&self) -> String {
-        if let Some(api_key) = self.api_key.clone() {
-            return api_key;
+    pub fn macaroon(&self) -> String {
+        if let Some(macaroon) = self.macaroon.clone() {
+            return macaroon;
         }
 
-        let api_key_file = self
-            .api_key_file
+        let macaroon_file = self
+            .macaroon_file
             .clone()
-            .unwrap_or_else(default_api_key_file);
-        std::fs::read_to_string(&api_key_file)
-            .unwrap_or_else(|e| panic!("failed to read API key file {api_key_file}: {e}"))
+            .unwrap_or_else(default_macaroon_file);
+        std::fs::read_to_string(&macaroon_file)
+            .unwrap_or_else(|e| panic!("failed to read macaroon file {macaroon_file}: {e}"))
             .trim()
             .to_string()
     }
@@ -74,6 +74,9 @@ pub fn default_tls_cert_file() -> String {
     format!("{}/.ldk-server/tls.crt", home_directory())
 }
 
-pub fn default_api_key_file() -> String {
-    format!("{}/.ldk-server/bitcoin/api_key", home_directory())
+pub fn default_macaroon_file() -> String {
+    format!(
+        "{}/.ldk-server/bitcoin/macaroons/admin.macaroon",
+        home_directory()
+    )
 }

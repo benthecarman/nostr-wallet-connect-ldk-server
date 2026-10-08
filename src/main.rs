@@ -55,7 +55,7 @@ async fn main() -> anyhow::Result<()> {
     let keys = get_keys(&config.keys_file);
 
     let cert = read(config.tls_cert_file())?;
-    let ldk_client = LdkServerClient::new(config.ldk_server_url.clone(), config.api_key(), &cert)
+    let ldk_client = LdkServerClient::new(config.ldk_server_url.clone(), config.macaroon(), &cert)
         .map_err(|e| anyhow!("failed to create LDK Server client: {e}"))?;
 
     if !config.recv_only() {
@@ -532,7 +532,7 @@ async fn handle_nwc_params(
                         result: None,
                     },
                     Some(res) => {
-                        info!("Looked up payment: {}", res.id);
+                        info!("Looked up payment: {}", res.payment_id);
 
                         let (description, description_hash) = match invoice {
                             Some(ref inv) => match inv.description() {
@@ -774,12 +774,12 @@ async fn handle_nwc321_pay(
 
     info!(
         "paid BIP-321 {} instruction: {}",
-        instruction_type, payment.id
+        instruction_type, payment.payment_id
     );
     nwc321::Response::success(
         nwc321::PAY_METHOD,
         nwc321::PayResponse {
-            transaction_id: payment.id.clone(),
+            transaction_id: payment.payment_id.clone(),
             state: "settled",
             instruction_type,
             amount: payment.amount_msat.unwrap_or(amount_msat),
@@ -942,12 +942,13 @@ async fn pay_keysend(
 ) -> anyhow::Result<Response> {
     debug!("paying keysend to {pubkey} for {amount_msats}msats");
 
-    if preimage.is_some() || !tlv_records.is_empty() {
+    if !tlv_records.is_empty() {
         return Ok(Response {
             result_type: method,
             error: Some(NIP47Error {
                 code: ErrorCode::NotImplemented,
-                message: "LDK Server spontaneous payments do not support caller-provided preimages or custom TLV records".to_string(),
+                message: "LDK Server spontaneous payments do not support custom TLV records"
+                    .to_string(),
             }),
             result: None,
         });
@@ -959,6 +960,7 @@ async fn pay_keysend(
             node_id: pubkey.to_string(),
             route_parameters: Some(default_route_parameters()),
             custom_tlvs: Vec::new(),
+            preimage,
         })
         .await?;
 

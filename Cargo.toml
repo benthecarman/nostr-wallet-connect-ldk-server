@@ -14,7 +14,7 @@ bitcoin-payment-instructions = "0.7.1"
 lightning-invoice = { version = "0.34.1", features = ["serde"] }
 nostr = { version = "0.44.5", features = ["nip47"] }
 nostr-sdk = { version = "0.44.1", features = ["nip47"] }
-ldk-server-client = { git = "https://github.com/lightningdevkit/ldk-server.git", rev = "7ffabc1cd54eff0362e00b796c416c3fb6e87432" }
+ldk-server-client = { git = "https://github.com/lightningdevkit/ldk-server.git", rev = "21a903ccb89496285c58a55ffdce42a9f0353a05" }
 tokio = { version = "1.53.1", features = ["full"] }
 tokio-stream = "0.1.19"
 serde = "1.0.229"
