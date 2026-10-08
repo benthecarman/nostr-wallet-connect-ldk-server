@@ -4,7 +4,7 @@ use crate::config::Config;
 use crate::payments::PaymentTracker;
 use anyhow::anyhow;
 use bitcoin::hashes::hex::FromHex;
-use bitcoin::hashes::Hash;
+use bitcoin::hashes::{sha256, Hash};
 use clap::Parser;
 use ldk_server_client::client::LdkServerClient;
 use ldk_server_client::error::{LdkServerError, LdkServerErrorCode};
@@ -738,6 +738,13 @@ async fn handle_nwc321_pay(
     let instruction_type = instruction.instruction_type();
     let created_at = Timestamp::now().as_secs();
     let route_parameters = Some(route_parameters(config.max_fee, max_fee));
+    // ldk-node uses the payment hash as the ID of a BOLT11 payment.
+    let existing_payment_id = match &instruction {
+        nwc321::SelectedInstruction::Bolt11 { invoice, .. } => {
+            Some(hex::encode(invoice.payment_hash().as_byte_array()))
+        }
+        nwc321::SelectedInstruction::Bolt12 { .. } => None,
+    };
     let sent = match instruction {
         nwc321::SelectedInstruction::Bolt11 {
             invoice,
@@ -768,7 +775,15 @@ async fn handle_nwc321_pay(
             .map(|response| response.payment_id),
     };
 
-    let payment = finish_payment(ldk, tracker, amount_msat, sent, max_fee.is_some()).await?;
+    let payment = finish_payment(
+        ldk,
+        tracker,
+        amount_msat,
+        sent,
+        existing_payment_id,
+        max_fee.is_some(),
+    )
+    .await?;
 
     info!(
         "paid BIP-321 {} instruction: {}",
@@ -945,7 +960,9 @@ async fn pay_invoice(
         .await
         .map(|res| res.payment_id);
 
-    let payment = finish_payment(ldk, tracker, msats, sent, false).await?;
+    // ldk-node uses the payment hash as the ID of a BOLT11 payment.
+    let payment_id = hex::encode(invoice.payment_hash().as_byte_array());
+    let payment = finish_payment(ldk, tracker, msats, sent, Some(payment_id), false).await?;
 
     info!("paid invoice: {}", invoice.payment_hash());
 
@@ -993,6 +1010,13 @@ async fn pay_keysend(
 
     debug!("paying keysend to {pubkey} for {msats}msats");
 
+    // ldk-node uses the payment hash as the ID of a keysend payment. Only a
+    // caller-provided preimage can repeat an earlier payment.
+    let existing_payment_id = params.preimage.as_ref().map(|preimage| {
+        let preimage = <[u8; 32]>::from_hex(preimage).expect("preimage was validated");
+        hex::encode(sha256::Hash::hash(&preimage).as_byte_array())
+    });
+
     let sent = ldk
         .spontaneous_send(SpontaneousSendRequest {
             amount_msat: msats,
@@ -1004,7 +1028,7 @@ async fn pay_keysend(
         .await
         .map(|res| res.payment_id);
 
-    let payment = finish_payment(ldk, tracker, msats, sent, false).await?;
+    let payment = finish_payment(ldk, tracker, msats, sent, existing_payment_id, false).await?;
 
     info!("paid keysend to {pubkey} for {msats}msats");
 
@@ -1020,21 +1044,36 @@ async fn pay_keysend(
 /// it succeeded. The reserved budget is released only when nothing was paid.
 /// A payment that is still pending, or whose state is not known, keeps its
 /// reservation because it can still succeed.
+///
+/// `existing_payment_id` is the ID that an earlier payment for the same hash
+/// has. If LDK Server refuses the payment because that payment is pending or
+/// has succeeded, wait for it instead, so a client that retries gets the
+/// result of the first payment.
 async fn finish_payment(
     ldk: &LdkServerClient,
     tracker: &Mutex<PaymentTracker>,
     amount_msat: u64,
     sent: Result<String, LdkServerError>,
+    existing_payment_id: Option<String>,
     fee_limited: bool,
 ) -> Result<Payment, NwcError> {
-    let payment_id = match sent {
-        Ok(payment_id) => payment_id,
-        Err(error) => {
-            if is_rejected_before_sending(&error) {
+    let (payment_id, reserved) = match sent {
+        Ok(payment_id) => (payment_id, true),
+        Err(error) => match existing_payment_id {
+            Some(payment_id) if is_existing_payment(&error) => {
+                // This request sends nothing new. If the earlier payment came
+                // through this service, it holds its own reservation.
                 tracker.lock().await.remove_payment(amount_msat);
+                info!("payment {payment_id} already exists");
+                (payment_id, false)
             }
-            return Err(send_error(&error, fee_limited));
-        }
+            _ => {
+                if is_rejected_before_sending(&error) {
+                    tracker.lock().await.remove_payment(amount_msat);
+                }
+                return Err(send_error(&error, fee_limited));
+            }
+        },
     };
 
     let payment = wait_for_payment(ldk, &payment_id)
@@ -1044,7 +1083,9 @@ async fn finish_payment(
     match payment_status(&payment) {
         Some(PaymentStatus::Succeeded) => Ok(payment),
         Some(PaymentStatus::Failed) => {
-            tracker.lock().await.remove_payment(amount_msat);
+            if reserved {
+                tracker.lock().await.remove_payment(amount_msat);
+            }
             Err(NwcError::new(PAYMENT_FAILED, "Payment failed."))
         }
         _ => Err(NwcError::new(
@@ -1052,6 +1093,16 @@ async fn finish_payment(
             "Payment is still pending. Check its state later with lookup_invoice.",
         )),
     }
+}
+
+/// ldk-node refuses a payment when a payment for the same hash is pending or
+/// has succeeded. LDK Server only exposes this through the message.
+fn is_existing_payment(error: &LdkServerError) -> bool {
+    error.error_code == LdkServerErrorCode::LightningError
+        && error
+            .message
+            .to_ascii_lowercase()
+            .contains("already been initiated")
 }
 
 /// LDK Server checks and routes a payment before the send call returns, so
@@ -1451,6 +1502,11 @@ mod tests {
         assert_eq!(send_error(&duplicate, false).code, PAYMENT_FAILED);
         assert_eq!(send_error(&invalid, false).code, BAD_REQUEST);
         assert_eq!(send_error(&internal, false).code, PAYMENT_FAILED);
+
+        assert!(is_existing_payment(&duplicate));
+        for error in [&insufficient, &no_route, &invalid, &internal] {
+            assert!(!is_existing_payment(error), "{error}");
+        }
 
         for error in [&insufficient, &no_route, &duplicate, &invalid] {
             assert!(is_rejected_before_sending(error), "{error}");
