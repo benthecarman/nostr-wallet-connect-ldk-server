@@ -7,7 +7,7 @@ use bitcoin::hashes::hex::FromHex;
 use bitcoin::hashes::Hash;
 use clap::Parser;
 use ldk_server_client::client::LdkServerClient;
-use ldk_server_client::error::LdkServerErrorCode;
+use ldk_server_client::error::{LdkServerError, LdkServerErrorCode};
 use ldk_server_client::ldk_server_grpc::api::{
     Bolt11ReceiveRequest, Bolt11SendRequest, Bolt12ReceiveRequest, Bolt12SendRequest,
     GetBalancesRequest, GetNodeInfoRequest, GetPaymentDetailsRequest, ListPaymentsRequest,
@@ -52,6 +52,24 @@ mod payments;
 
 /// How long handled request IDs are remembered. Older requests are dropped.
 const REPLAY_WINDOW_SECONDS: u64 = 24 * 60 * 60;
+/// How long a request may take before it is abandoned.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long to wait for a payment to resolve. This is less than
+/// `REQUEST_TIMEOUT`, so the client still gets a response.
+const PAYMENT_TIMEOUT: Duration = Duration::from_secs(45);
+/// How far back to fetch requests after a reconnect.
+const RECONNECT_LOOKBACK_SECONDS: u64 = 5 * 60;
+const ENCRYPTION_SCHEMES: &str = "nip44_v2 nip04";
+
+const BAD_REQUEST: &str = "BAD_REQUEST";
+const FEE_LIMIT_EXCEEDED: &str = "FEE_LIMIT_EXCEEDED";
+const INSUFFICIENT_BALANCE: &str = "INSUFFICIENT_BALANCE";
+const INTERNAL: &str = "INTERNAL";
+const NOT_FOUND: &str = "NOT_FOUND";
+const NOT_IMPLEMENTED: &str = "NOT_IMPLEMENTED";
+const PAYMENT_FAILED: &str = "PAYMENT_FAILED";
+const QUOTA_EXCEEDED: &str = "QUOTA_EXCEEDED";
+const RESTRICTED: &str = "RESTRICTED";
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -143,7 +161,7 @@ async fn main() -> anyhow::Result<()> {
 
 async fn event_loop(
     config: &Config,
-    mut keys: Nip47Keys,
+    keys: Nip47Keys,
     ldk_client: LdkServerClient,
     active_requests: Arc<RwLock<HashSet<EventId>>>,
 ) -> anyhow::Result<()> {
@@ -151,6 +169,7 @@ async fn event_loop(
     // Event IDs that were already processed. A relay can deliver the same
     // request more than once, and a replayed payment request would pay again.
     let handled_events = Arc::new(Mutex::new(HashMap::<EventId, Instant>::new()));
+    let mut since = Timestamp::now();
     // loop in case we get disconnected
     loop {
         let client = Client::new(keys.server_keys());
@@ -158,26 +177,15 @@ async fn event_loop(
 
         client.connect().await;
 
-        // broadcast info event
-        let content: String = advertised_methods(config)
-            .iter()
-            .map(String::as_str)
-            .collect::<Vec<_>>()
-            .join(" ");
-        if keys.sent_info_content.as_deref() != Some(content.as_str()) {
-            let info = EventBuilder::new(Kind::WalletConnectInfo, content)
-                .sign_with_keys(&keys.server_keys())?;
-            client.send_event(&info).await?;
-
-            keys.sent_info_content = Some(info.content);
-            write_keys(keys.clone(), Path::new(&config.keys_file));
-        }
+        // Publish the info event on every connection, in case the relay
+        // dropped it.
+        client.send_event(&info_event(config, &keys)?).await?;
 
         let subscription = Filter::new()
             .kinds(vec![Kind::WalletConnectRequest])
             .author(keys.user_keys().public_key())
             .pubkey(keys.server_keys().public_key())
-            .since(Timestamp::now());
+            .since(since);
 
         client.subscribe(subscription, None).await?;
 
@@ -212,6 +220,13 @@ async fn event_loop(
                                     continue;
                                 }
 
+                                // NIP-40: the client no longer wants an
+                                // expired request to be done.
+                                if event.is_expired() {
+                                    debug!("Ignoring expired request: {}", event.id);
+                                    continue;
+                                }
+
                                 // Drop events that were handled before.
                                 let mut handled = handled_events.lock().await;
                                 handled.retain(|_, seen_at| {
@@ -238,7 +253,7 @@ async fn event_loop(
                                     drop(ar);
 
                                     match tokio::time::timeout(
-                                        Duration::from_secs(60),
+                                        REQUEST_TIMEOUT,
                                         handle_nwc_request(*event, keys, config, &client, tracker, ldk),
                                     )
                                     .await
@@ -270,7 +285,23 @@ async fn event_loop(
         }
 
         client.disconnect().await;
+
+        // A subscription that starts at "now" loses the requests that were
+        // published while we reconnect. Look back a few minutes;
+        // handled_events drops the requests that were already processed.
+        since = Timestamp::from_secs(
+            Timestamp::now()
+                .as_secs()
+                .saturating_sub(RECONNECT_LOOKBACK_SECONDS),
+        );
     }
+}
+
+fn info_event(config: &Config, keys: &Nip47Keys) -> anyhow::Result<Event> {
+    let content = advertised_methods(config).join(" ");
+    Ok(EventBuilder::new(Kind::WalletConnectInfo, content)
+        .tag(Tag::parse(["encryption", ENCRYPTION_SCHEMES])?)
+        .sign_with_keys(&keys.server_keys())?)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -319,92 +350,111 @@ async fn handle_nwc_request(
 ) -> anyhow::Result<()> {
     let (decrypted, scheme) = decrypt_request_content(&keys, &event.content)?;
 
-    let raw: Value = serde_json::from_str(&decrypted)?;
-    if let Some(method) = raw.get("method").and_then(Value::as_str).map(str::to_owned) {
-        if method == nwc321::PAY_METHOD || method == nwc321::RECEIVE_METHOD {
-            let request = match serde_json::from_value::<nwc321::Request>(raw) {
-                Ok(request) => request,
-                Err(error) => {
-                    let response = nwc321::Response::<Value>::error(
-                        if method == nwc321::PAY_METHOD {
-                            nwc321::PAY_METHOD
-                        } else {
-                            nwc321::RECEIVE_METHOD
-                        },
-                        "BAD_REQUEST",
-                        format!("invalid request: {error}"),
-                    );
-                    return send_nwc_response(
-                        serde_json::to_string(&response)?,
-                        &event,
-                        &keys,
-                        client,
-                        None,
-                        scheme,
-                    )
-                    .await;
-                }
-            };
-            return handle_nwc321_request(
-                request, &event, &keys, &config, client, tracker, ldk, scheme,
-            )
-            .await;
+    // From here on, every request gets a response, so the client does not
+    // wait until it times out.
+    let raw: Value = match serde_json::from_str(&decrypted) {
+        Ok(raw) => raw,
+        Err(error) => {
+            let content = error_response(
+                "",
+                NwcError::new(BAD_REQUEST, format!("Invalid request: {error}")),
+            )?;
+            return send_nwc_response(content, &event, &keys, client, None, scheme).await;
         }
+    };
+    let method_name = raw
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+
+    if method_name == nwc321::PAY_METHOD || method_name == nwc321::RECEIVE_METHOD {
+        let request = match serde_json::from_value::<nwc321::Request>(raw) {
+            Ok(request) => request,
+            Err(error) => {
+                let content = error_response(
+                    &method_name,
+                    NwcError::new(BAD_REQUEST, format!("invalid request: {error}")),
+                )?;
+                return send_nwc_response(content, &event, &keys, client, None, scheme).await;
+            }
+        };
+        return handle_nwc321_request(
+            request, &event, &keys, &config, client, tracker, ldk, scheme,
+        )
+        .await;
     }
 
-    let req: Request = Request::from_json(&decrypted)?;
+    if !Method::from_str(&method_name).is_ok_and(|method| METHODS.contains(&method)) {
+        let content = error_response(
+            &method_name,
+            NwcError::new(
+                NOT_IMPLEMENTED,
+                format!("Method not implemented: {method_name}"),
+            ),
+        )?;
+        return send_nwc_response(content, &event, &keys, client, None, scheme).await;
+    }
+
+    let req: Request = match Request::from_json(&decrypted) {
+        Ok(req) => req,
+        Err(error) => {
+            let content = error_response(
+                &method_name,
+                NwcError::new(BAD_REQUEST, format!("Invalid params: {error}")),
+            )?;
+            return send_nwc_response(content, &event, &keys, client, None, scheme).await;
+        }
+    };
 
     debug!("Request params: {:?}", req.params);
 
     // split up the multis into their parts
-    match req.params {
-        RequestParams::MultiPayInvoice(params) => {
-            for inv in params.invoices {
-                let params = RequestParams::PayInvoice(inv);
-                let ldk = ldk.clone();
-                let tracker = tracker.clone();
-                let keys = keys.clone();
-                let config = config.clone();
-                let client = client.clone();
-                let event = event.clone();
-                spawn(async move {
-                    handle_nwc_params(
-                        params, req.method, &event, &keys, &config, &client, tracker, ldk, scheme,
-                    )
-                    .await
-                })
-                .await??;
-            }
-
-            Ok(())
-        }
-        RequestParams::MultiPayKeysend(params) => {
-            for inv in params.keysends {
-                let params = RequestParams::PayKeysend(inv);
-                let ldk = ldk.clone();
-                let tracker = tracker.clone();
-                let keys = keys.clone();
-                let config = config.clone();
-                let client = client.clone();
-                let event = event.clone();
-                spawn(async move {
-                    handle_nwc_params(
-                        params, req.method, &event, &keys, &config, &client, tracker, ldk, scheme,
-                    )
-                    .await
-                })
-                .await??;
-            }
-
-            Ok(())
-        }
+    let parts = match req.params {
+        RequestParams::MultiPayInvoice(params) => params
+            .invoices
+            .into_iter()
+            .map(RequestParams::PayInvoice)
+            .collect(),
+        RequestParams::MultiPayKeysend(params) => params
+            .keysends
+            .into_iter()
+            .map(RequestParams::PayKeysend)
+            .collect::<Vec<_>>(),
         params => {
-            handle_nwc_params(
+            return handle_nwc_params(
                 params, req.method, &event, &keys, &config, client, tracker, ldk, scheme,
             )
             .await
         }
+    };
+
+    // Pay the parts in parallel. Each part gets its own response, and a slow
+    // payment must not hold up the others until the request times out.
+    let tasks = parts
+        .into_iter()
+        .map(|params| {
+            let ldk = ldk.clone();
+            let tracker = tracker.clone();
+            let keys = keys.clone();
+            let config = config.clone();
+            let client = client.clone();
+            let event = event.clone();
+            spawn(async move {
+                handle_nwc_params(
+                    params, req.method, &event, &keys, &config, &client, tracker, ldk, scheme,
+                )
+                .await
+            })
+        })
+        .collect::<Vec<_>>();
+    for task in tasks {
+        if let Err(e) = task.await? {
+            error!("Error processing request: {e}");
+        }
     }
+
+    Ok(())
 }
 
 async fn handle_nwc_params(
@@ -418,299 +468,198 @@ async fn handle_nwc_params(
     ldk: LdkServerClient,
     scheme: Encryption,
 ) -> anyhow::Result<()> {
-    let mut d_tag: Option<Tag> = None;
+    let d_tag = response_d_tag(&params, method);
 
     let content = if !check_nwc_permissions(config, method) {
-        Response {
-            result_type: method,
-            error: Some(NIP47Error {
-                code: ErrorCode::Restricted,
-                message: "Method not allowed.".to_string(),
-            }),
-            result: None,
-        }
+        error_response(
+            method.as_str(),
+            NwcError::new(RESTRICTED, "Method not allowed."),
+        )?
     } else {
-        match params {
-            RequestParams::PayInvoice(params) => {
-                d_tag = params.id.map(Tag::identifier);
-
-                let invoice = Bolt11Invoice::from_str(&params.invoice)
-                    .map_err(|_| anyhow!("Failed to parse invoice"))?;
-                let msats = invoice
-                    .amount_milli_satoshis()
-                    .or(params.amount)
-                    .unwrap_or(0);
-
-                // Atomically check limits and reserve the amount
-                let error_msg = {
-                    let mut tracker_guard = tracker.lock().await;
-                    if config.max_amount > 0 && msats > config.max_amount * 1_000 {
-                        Some("Invoice amount too high.")
-                    } else if config.daily_limit > 0
-                        && tracker_guard.sum_payments() + msats > config.daily_limit * 1_000
-                    {
-                        Some("Daily limit exceeded.")
-                    } else {
-                        tracker_guard.add_payment(msats);
-                        None
-                    }
-                };
-
-                // verify amount, convert to msats
-                match error_msg {
-                    None => match pay_invoice(invoice, params.amount, ldk, method).await {
-                        Ok(content) => {
-                            if content.error.is_some() {
-                                tracker.lock().await.remove_payment(msats);
-                            }
-                            content
-                        }
-                        Err(e) => {
-                            error!("Error paying invoice: {e}");
-                            tracker.lock().await.remove_payment(msats);
-
-                            Response {
-                                result_type: method,
-                                error: Some(NIP47Error {
-                                    code: ErrorCode::InsufficientBalance,
-                                    message: format!("Failed to pay invoice: {e}"),
-                                }),
-                                result: None,
-                            }
-                        }
-                    },
-                    Some(err_msg) => Response {
-                        result_type: method,
-                        error: Some(NIP47Error {
-                            code: ErrorCode::QuotaExceeded,
-                            message: err_msg.to_string(),
-                        }),
-                        result: None,
-                    },
-                }
-            }
-            RequestParams::PayKeysend(params) => {
-                d_tag = params.id.map(Tag::identifier);
-
-                let msats = params.amount;
-                // Validate the pubkey before any budget is reserved. A bad
-                // pubkey must not hold the reserved amount for a day.
-                let pubkey = bitcoin::secp256k1::PublicKey::from_str(&params.pubkey)
-                    .map_err(|_| anyhow!("Invalid pubkey: {}", params.pubkey))?;
-                // Atomically check limits and reserve the amount
-                let error_msg = {
-                    let mut tracker_guard = tracker.lock().await;
-                    if config.max_amount > 0 && msats > config.max_amount * 1_000 {
-                        Some("Invoice amount too high.")
-                    } else if config.daily_limit > 0
-                        && tracker_guard.sum_payments() + msats > config.daily_limit * 1_000
-                    {
-                        Some("Daily limit exceeded.")
-                    } else {
-                        tracker_guard.add_payment(msats);
-                        None
-                    }
-                };
-
-                // verify amount, convert to msats
-                match error_msg {
-                    None => {
-                        match pay_keysend(
-                            pubkey,
-                            params.preimage,
-                            params.tlv_records,
-                            msats,
-                            ldk,
-                            method,
-                        )
-                        .await
-                        {
-                            Ok(content) => {
-                                if content.error.is_some() {
-                                    tracker.lock().await.remove_payment(msats);
-                                }
-                                content
-                            }
-                            Err(e) => {
-                                error!("Error paying keysend: {e}");
-                                tracker.lock().await.remove_payment(msats);
-
-                                Response {
-                                    result_type: method,
-                                    error: Some(NIP47Error {
-                                        code: ErrorCode::PaymentFailed,
-                                        message: format!("Failed to pay keysend: {e}"),
-                                    }),
-                                    result: None,
-                                }
-                            }
-                        }
-                    }
-                    Some(err_msg) => Response {
-                        result_type: method,
-                        error: Some(NIP47Error {
-                            code: ErrorCode::QuotaExceeded,
-                            message: err_msg.to_string(),
-                        }),
-                        result: None,
-                    },
-                }
-            }
-            RequestParams::MakeInvoice(params) => {
-                let description =
-                    ldk_invoice_description(params.description, params.description_hash)?;
-                let res = ldk
-                    .bolt11_receive(Bolt11ReceiveRequest {
-                        amount_msat: Some(params.amount),
-                        description,
-                        expiry_secs: params.expiry.unwrap_or(86_400) as u32,
-                    })
-                    .await?;
-
-                info!("Created invoice: {}", res.invoice);
-
-                Response {
-                    result_type: method,
-                    error: None,
-                    result: Some(ResponseResult::MakeInvoice(MakeInvoiceResponse {
-                        invoice: res.invoice,
-                        payment_hash: Some(res.payment_hash),
-                        description: None,
-                        description_hash: None,
-                        preimage: None,
-                        amount: Some(params.amount),
-                        created_at: None,
-                        expires_at: None,
-                    })),
-                }
-            }
-            RequestParams::LookupInvoice(params) => {
-                let mut invoice: Option<Bolt11Invoice> = None;
-                let payment_hash: Vec<u8> = match params.payment_hash {
-                    None => match params.invoice {
-                        None => return Err(anyhow!("Missing payment_hash or invoice")),
-                        Some(bolt11) => {
-                            let inv = Bolt11Invoice::from_str(&bolt11)
-                                .map_err(|_| anyhow!("Failed to parse invoice"))?;
-                            invoice = Some(inv.clone());
-                            inv.payment_hash().as_byte_array().to_vec()
-                        }
-                    },
-                    Some(str) => FromHex::from_hex(&str)?,
-                };
-
-                match find_payment_by_hash(&ldk, &hex::encode(&payment_hash)).await? {
-                    None => Response {
-                        result_type: method,
-                        error: Some(NIP47Error {
-                            code: ErrorCode::NotFound,
-                            message: "Invoice not found.".to_string(),
-                        }),
-                        result: None,
-                    },
-                    Some(res) => {
-                        info!("Looked up payment: {}", res.payment_id);
-
-                        let (description, description_hash) = match invoice {
-                            Some(ref inv) => match inv.description() {
-                                Bolt11InvoiceDescriptionRef::Direct(desc) => {
-                                    (Some(desc.to_string()), None)
-                                }
-                                Bolt11InvoiceDescriptionRef::Hash(hash) => {
-                                    (None, Some(hash.0.to_string()))
-                                }
-                            },
-                            None => (None, None),
-                        };
-
-                        let preimage = payment_preimage(&res);
-
-                        let settled_at = if payment_status(&res) == Some(PaymentStatus::Succeeded) {
-                            Some(res.latest_update_timestamp)
-                        } else {
-                            None
-                        };
-
-                        let expires_at = invoice.as_ref().map(|inv| {
-                            Timestamp::from_secs(
-                                inv.duration_since_epoch().as_secs() + inv.expiry_time().as_secs(),
-                            )
-                        });
-
-                        Response {
-                            result_type: method,
-                            error: None,
-                            result: Some(ResponseResult::LookupInvoice(LookupInvoiceResponse {
-                                transaction_type: None,
-                                state: None,
-                                invoice: invoice.map(|inv| inv.to_string()),
-                                description,
-                                description_hash,
-                                preimage,
-                                payment_hash: hex::encode(payment_hash),
-                                amount: res.amount_msat.unwrap_or(0),
-                                fees_paid: res.fee_paid_msat.unwrap_or(0),
-                                created_at: Timestamp::from_secs(res.latest_update_timestamp),
-                                expires_at,
-                                settled_at: settled_at.map(Timestamp::from_secs),
-                                metadata: None,
-                            })),
-                        }
-                    }
-                }
-            }
-            RequestParams::GetBalance => {
-                let balance: u64 = if config.recv_only() || config.daily_limit == 0 {
-                    let balances = ldk.get_balances(GetBalancesRequest {}).await?;
-                    balances.total_lightning_balance_sats * 1_000
-                } else {
-                    // calculate remaining balance based on daily limit
-                    let tracker = tracker.lock().await.sum_payments();
-                    (config.daily_limit * 1_000).saturating_sub(tracker)
-                };
-
-                info!("Current balance: {balance} msats");
-
-                Response {
-                    result_type: method,
-                    error: None,
-                    result: Some(ResponseResult::GetBalance(GetBalanceResponse { balance })),
-                }
-            }
-            RequestParams::GetInfo => {
-                let node_info = ldk.get_node_info(GetNodeInfoRequest {}).await?;
-                let best_block = node_info.current_best_block.clone();
-                info!("Getting info");
-                Response {
-                    result_type: method,
-                    error: None,
-                    result: Some(ResponseResult::GetInfo(GetInfoResponse {
-                        alias: node_info.node_alias,
-                        color: None,
-                        pubkey: Some(node_info.node_id),
-                        network: Some(ldk_network_name(node_info.network)),
-                        block_height: best_block.as_ref().map(|block| block.height),
-                        block_hash: best_block.map(|block| block.block_hash),
-                        methods: methods(config),
-                        notifications: Vec::new(),
-                    })),
-                }
-            }
-            _ => {
-                return Err(anyhow!("Command not supported"));
-            }
+        match nwc_result(params, config, &tracker, &ldk).await {
+            Ok(result) => success_response(method, result, config)?,
+            Err(error) => error_response(method.as_str(), error)?,
         }
     };
 
-    let content_json = if method == Method::GetInfo && content.error.is_none() {
-        let mut value = serde_json::to_value(&content)?;
-        value["result"]["methods"] = serde_json::to_value(advertised_methods(config))?;
-        serde_json::to_string(&value)?
-    } else {
-        content.as_json()
+    send_nwc_response(content, event, keys, client, d_tag, scheme).await
+}
+
+/// The `d` tag of a payment response. NIP-47 asks for one on each response
+/// to a multi request: the `id` of the part, or else the payment hash of the
+/// invoice or the pubkey of the keysend.
+fn response_d_tag(params: &RequestParams, method: Method) -> Option<Tag> {
+    let multi = matches!(method, Method::MultiPayInvoice | Method::MultiPayKeysend);
+    let id = match params {
+        RequestParams::PayInvoice(params) => params.id.clone().or_else(|| {
+            multi
+                .then(|| Bolt11Invoice::from_str(&params.invoice).ok())
+                .flatten()
+                .map(|invoice| invoice.payment_hash().to_string())
+        }),
+        RequestParams::PayKeysend(params) => params
+            .id
+            .clone()
+            .or_else(|| multi.then(|| params.pubkey.clone())),
+        _ => None,
+    };
+    id.map(Tag::identifier)
+}
+
+async fn nwc_result(
+    params: RequestParams,
+    config: &Config,
+    tracker: &Mutex<PaymentTracker>,
+    ldk: &LdkServerClient,
+) -> Result<ResponseResult, NwcError> {
+    match params {
+        RequestParams::PayInvoice(params) => {
+            let invoice = Bolt11Invoice::from_str(&params.invoice)
+                .map_err(|_| NwcError::new(BAD_REQUEST, "Failed to parse invoice"))?;
+            pay_invoice(invoice, params.amount, config, tracker, ldk).await
+        }
+        RequestParams::PayKeysend(params) => pay_keysend(params, config, tracker, ldk).await,
+        RequestParams::MakeInvoice(params) => {
+            let description = ldk_invoice_description(params.description, params.description_hash)
+                .map_err(|e| NwcError::new(BAD_REQUEST, e.to_string()))?;
+            let res = ldk
+                .bolt11_receive(Bolt11ReceiveRequest {
+                    amount_msat: Some(params.amount),
+                    description,
+                    expiry_secs: params.expiry.unwrap_or(86_400) as u32,
+                })
+                .await
+                .map_err(|e| ldk_error("Failed to create invoice", e))?;
+
+            info!("Created invoice: {}", res.invoice);
+
+            Ok(ResponseResult::MakeInvoice(MakeInvoiceResponse {
+                invoice: res.invoice,
+                payment_hash: Some(res.payment_hash),
+                description: None,
+                description_hash: None,
+                preimage: None,
+                amount: Some(params.amount),
+                created_at: None,
+                expires_at: None,
+            }))
+        }
+        RequestParams::LookupInvoice(params) => lookup_invoice(params, ldk).await,
+        RequestParams::GetBalance => {
+            let balance: u64 = if config.recv_only() || config.daily_limit == 0 {
+                let balances = ldk
+                    .get_balances(GetBalancesRequest {})
+                    .await
+                    .map_err(|e| ldk_error("Failed to get balance", e))?;
+                balances.total_lightning_balance_sats * 1_000
+            } else {
+                // calculate remaining balance based on daily limit
+                let tracker = tracker.lock().await.sum_payments();
+                (config.daily_limit * 1_000).saturating_sub(tracker)
+            };
+
+            info!("Current balance: {balance} msats");
+
+            Ok(ResponseResult::GetBalance(GetBalanceResponse { balance }))
+        }
+        RequestParams::GetInfo => {
+            info!("Getting info");
+            let node_info = match ldk.get_node_info(GetNodeInfoRequest {}).await {
+                Ok(node_info) => Some(node_info),
+                // A least-privilege macaroon may not have node:read. Answer
+                // without the node fields.
+                Err(e) if e.error_code == LdkServerErrorCode::AuthorizationError => {
+                    debug!("get_node_info not permitted: {e}");
+                    None
+                }
+                Err(e) => return Err(ldk_error("Failed to get node info", e)),
+            };
+            let best_block = node_info
+                .as_ref()
+                .and_then(|info| info.current_best_block.clone());
+            Ok(ResponseResult::GetInfo(GetInfoResponse {
+                alias: node_info.as_ref().and_then(|info| info.node_alias.clone()),
+                color: None,
+                pubkey: node_info.as_ref().map(|info| info.node_id.clone()),
+                network: node_info
+                    .as_ref()
+                    .map(|info| ldk_network_name(info.network)),
+                block_height: best_block.as_ref().map(|block| block.height),
+                block_hash: best_block.map(|block| block.block_hash),
+                methods: methods(config),
+                notifications: Vec::new(),
+            }))
+        }
+        _ => Err(NwcError::new(NOT_IMPLEMENTED, "Method not implemented")),
+    }
+}
+
+async fn lookup_invoice(
+    params: LookupInvoiceRequest,
+    ldk: &LdkServerClient,
+) -> Result<ResponseResult, NwcError> {
+    let mut invoice: Option<Bolt11Invoice> = None;
+    let payment_hash: Vec<u8> = match params.payment_hash {
+        None => match params.invoice {
+            None => {
+                return Err(NwcError::new(
+                    BAD_REQUEST,
+                    "Missing payment_hash or invoice",
+                ))
+            }
+            Some(bolt11) => {
+                let inv = Bolt11Invoice::from_str(&bolt11)
+                    .map_err(|_| NwcError::new(BAD_REQUEST, "Failed to parse invoice"))?;
+                invoice = Some(inv.clone());
+                inv.payment_hash().as_byte_array().to_vec()
+            }
+        },
+        Some(str) => FromHex::from_hex(&str)
+            .map_err(|_| NwcError::new(BAD_REQUEST, "Invalid payment_hash"))?,
     };
 
-    send_nwc_response(content_json, event, keys, client, d_tag, scheme).await
+    let res = find_payment_by_hash(ldk, &hex::encode(&payment_hash))
+        .await
+        .map_err(|e| ldk_error("Failed to look up payment", e))?
+        .ok_or_else(|| NwcError::new(NOT_FOUND, "Invoice not found."))?;
+
+    info!("Looked up payment: {}", res.payment_id);
+
+    let (description, description_hash) = match invoice {
+        Some(ref inv) => match inv.description() {
+            Bolt11InvoiceDescriptionRef::Direct(desc) => (Some(desc.to_string()), None),
+            Bolt11InvoiceDescriptionRef::Hash(hash) => (None, Some(hash.0.to_string())),
+        },
+        None => (None, None),
+    };
+
+    let preimage = payment_preimage(&res);
+
+    let settled_at = if payment_status(&res) == Some(PaymentStatus::Succeeded) {
+        Some(res.latest_update_timestamp)
+    } else {
+        None
+    };
+
+    let expires_at = invoice.as_ref().map(|inv| {
+        Timestamp::from_secs(inv.duration_since_epoch().as_secs() + inv.expiry_time().as_secs())
+    });
+
+    Ok(ResponseResult::LookupInvoice(LookupInvoiceResponse {
+        transaction_type: None,
+        state: None,
+        invoice: invoice.map(|inv| inv.to_string()),
+        description,
+        description_hash,
+        preimage,
+        payment_hash: hex::encode(payment_hash),
+        amount: res.amount_msat.unwrap_or(0),
+        fees_paid: res.fee_paid_msat.unwrap_or(0),
+        created_at: Timestamp::from_secs(res.latest_update_timestamp),
+        expires_at,
+        settled_at: settled_at.map(Timestamp::from_secs),
+        metadata: None,
+    }))
 }
 
 async fn handle_nwc321_request(
@@ -725,10 +674,22 @@ async fn handle_nwc321_request(
 ) -> anyhow::Result<()> {
     let content = match request {
         nwc321::Request::Pay(request) => {
-            serde_json::to_string(&handle_nwc321_pay(request, config, tracker, ldk).await)?
+            let response = match handle_nwc321_pay(request, config, &tracker, &ldk).await {
+                Ok(response) => nwc321::Response::success(nwc321::PAY_METHOD, response),
+                Err(error) => {
+                    nwc321::Response::error(nwc321::PAY_METHOD, error.code, error.message)
+                }
+            };
+            serde_json::to_string(&response)?
         }
         nwc321::Request::Receive(request) => {
-            serde_json::to_string(&handle_nwc321_receive(request, ldk).await)?
+            let response = match handle_nwc321_receive(request, &ldk).await {
+                Ok(response) => nwc321::Response::success(nwc321::RECEIVE_METHOD, response),
+                Err(error) => {
+                    nwc321::Response::error(nwc321::RECEIVE_METHOD, error.code, error.message)
+                }
+            };
+            serde_json::to_string(&response)?
         }
     };
 
@@ -738,56 +699,46 @@ async fn handle_nwc321_request(
 async fn handle_nwc321_pay(
     request: nwc321::PayRequest,
     config: &Config,
-    tracker: Arc<Mutex<PaymentTracker>>,
-    ldk: LdkServerClient,
-) -> nwc321::Response<nwc321::PayResponse> {
+    tracker: &Mutex<PaymentTracker>,
+    ldk: &LdkServerClient,
+) -> Result<nwc321::PayResponse, NwcError> {
     if config.recv_only() {
-        return nwc321::Response::error(nwc321::PAY_METHOD, "RESTRICTED", "Method not allowed.");
+        return Err(NwcError::new(RESTRICTED, "Method not allowed."));
     }
 
-    let node_info = match ldk.get_node_info(GetNodeInfoRequest {}).await {
-        Ok(node_info) => node_info,
-        Err(error) => {
-            return nwc321::Response::error(
-                nwc321::PAY_METHOD,
-                "INTERNAL",
-                format!("failed to get node network: {error}"),
-            );
-        }
-    };
-    let network = match bitcoin_network(node_info.network) {
-        Some(network) => network,
-        None => {
-            return nwc321::Response::error(
-                nwc321::PAY_METHOD,
-                "INTERNAL",
-                "LDK Server returned an unknown Bitcoin network",
-            );
-        }
-    };
+    let node_info = ldk
+        .get_node_info(GetNodeInfoRequest {})
+        .await
+        .map_err(|e| ldk_error("failed to get node network", e))?;
+    let network = bitcoin_network(node_info.network)
+        .ok_or_else(|| NwcError::new(INTERNAL, "LDK Server returned an unknown Bitcoin network"))?;
 
-    let instruction = match nwc321::select_payment_instruction(request, network).await {
-        Ok(instruction) => instruction,
-        Err(error) => {
+    let max_fee = request.max_fee;
+    let instruction = nwc321::select_payment_instruction(request, network)
+        .await
+        .map_err(|error| {
             let code = match error.code {
-                nwc321::RequestErrorCode::BadRequest => "BAD_REQUEST",
+                nwc321::RequestErrorCode::BadRequest => BAD_REQUEST,
                 nwc321::RequestErrorCode::UnsupportedPaymentInstruction => {
                     "UNSUPPORTED_PAYMENT_INSTRUCTION"
                 }
                 nwc321::RequestErrorCode::UnsupportedNetwork => "UNSUPPORTED_NETWORK",
             };
-            return nwc321::Response::error(nwc321::PAY_METHOD, code, error.message);
+            NwcError::new(code, error.message)
+        })?;
+    if let nwc321::SelectedInstruction::Bolt11 { invoice, .. } = &instruction {
+        if invoice.is_expired() {
+            return Err(NwcError::new(BAD_REQUEST, "Invoice has expired."));
         }
-    };
+    }
 
     let amount_msat = instruction.amount_msat();
-    if let Some(message) = reserve_payment(config, &tracker, amount_msat).await {
-        return nwc321::Response::error(nwc321::PAY_METHOD, "QUOTA_EXCEEDED", message);
-    }
+    reserve_payment(config, tracker, amount_msat).await?;
 
     let instruction_type = instruction.instruction_type();
     let created_at = Timestamp::now().as_secs();
-    let payment_id = match instruction {
+    let route_parameters = Some(route_parameters(config.max_fee, max_fee));
+    let sent = match instruction {
         nwc321::SelectedInstruction::Bolt11 {
             invoice,
             amount_msat,
@@ -796,7 +747,7 @@ async fn handle_nwc321_pay(
             ldk.bolt11_send(Bolt11SendRequest {
                 invoice: invoice.to_string(),
                 amount_msat: invoice_amount.is_none().then_some(amount_msat),
-                route_parameters: Some(default_route_parameters()),
+                route_parameters,
             })
             .await
             .map(|response| response.payment_id)
@@ -811,78 +762,43 @@ async fn handle_nwc321_pay(
                 amount_msat: Some(amount_msat),
                 quantity: None,
                 payer_note,
-                route_parameters: Some(default_route_parameters()),
+                route_parameters,
             })
             .await
             .map(|response| response.payment_id),
     };
 
-    let payment_id = match payment_id {
-        Ok(payment_id) => payment_id,
-        Err(error) => {
-            tracker.lock().await.remove_payment(amount_msat);
-            return nwc321::Response::error(
-                nwc321::PAY_METHOD,
-                "PAYMENT_FAILED",
-                format!("failed to start payment: {error}"),
-            );
-        }
-    };
-
-    let payment = match wait_for_payment(&ldk, payment_id).await {
-        Ok(payment) => payment,
-        Err(error) => {
-            tracker.lock().await.remove_payment(amount_msat);
-            return nwc321::Response::error(
-                nwc321::PAY_METHOD,
-                "PAYMENT_FAILED",
-                format!("failed to get payment result: {error}"),
-            );
-        }
-    };
-
-    if payment_status(&payment) != Some(PaymentStatus::Succeeded) {
-        tracker.lock().await.remove_payment(amount_msat);
-        let message = match payment_status(&payment) {
-            Some(PaymentStatus::Failed) => "Payment failed",
-            _ => "Payment status remained pending",
-        };
-        return nwc321::Response::error(nwc321::PAY_METHOD, "PAYMENT_FAILED", message);
-    }
+    let payment = finish_payment(ldk, tracker, amount_msat, sent, max_fee.is_some()).await?;
 
     info!(
         "paid BIP-321 {} instruction: {}",
         instruction_type, payment.payment_id
     );
-    nwc321::Response::success(
-        nwc321::PAY_METHOD,
-        nwc321::PayResponse {
-            transaction_id: payment.payment_id.clone(),
-            state: "settled",
-            instruction_type,
-            amount: payment.amount_msat.unwrap_or(amount_msat),
-            fees_paid: payment.fee_paid_msat.unwrap_or(0),
-            payment_hash: payment_hash(&payment),
-            preimage: payment_preimage(&payment),
-            created_at,
-            settled_at: Some(payment.latest_update_timestamp),
-        },
-    )
+    Ok(nwc321::PayResponse {
+        transaction_id: payment.payment_id.clone(),
+        state: "settled",
+        instruction_type,
+        amount: payment.amount_msat.unwrap_or(amount_msat),
+        fees_paid: payment.fee_paid_msat.unwrap_or(0),
+        payment_hash: payment_hash(&payment),
+        preimage: payment_preimage(&payment),
+        created_at,
+        settled_at: Some(payment.latest_update_timestamp),
+    })
 }
 
 async fn handle_nwc321_receive(
     request: nwc321::ReceiveRequest,
-    ldk: LdkServerClient,
-) -> nwc321::Response<nwc321::ReceiveResponse> {
+    ldk: &LdkServerClient,
+) -> Result<nwc321::ReceiveResponse, NwcError> {
     if request.amount == Some(0) {
-        return nwc321::Response::error(
-            nwc321::RECEIVE_METHOD,
-            "BAD_REQUEST",
+        return Err(NwcError::new(
+            BAD_REQUEST,
             "amount must be greater than zero",
-        );
+        ));
     }
 
-    let response = match ldk
+    let response = ldk
         .bolt12_receive(Bolt12ReceiveRequest {
             description: request.description.unwrap_or_default(),
             amount_msat: request.amount,
@@ -890,47 +806,86 @@ async fn handle_nwc321_receive(
             quantity: None,
         })
         .await
-    {
-        Ok(response) => response,
-        Err(error) => {
-            return nwc321::Response::error(
-                nwc321::RECEIVE_METHOD,
-                "INTERNAL",
-                format!("failed to create BOLT12 offer: {error}"),
-            );
-        }
-    };
+        .map_err(|e| ldk_error("failed to create BOLT12 offer", e))?;
 
     info!(
         "Created BIP-321 payment URI for offer {}",
         response.offer_id
     );
-    nwc321::Response::success(
-        nwc321::RECEIVE_METHOD,
-        nwc321::ReceiveResponse {
-            bip321: nwc321::bip321_offer_uri(&response.offer),
-            transaction_id: None,
-        },
-    )
+    Ok(nwc321::ReceiveResponse {
+        bip321: nwc321::bip321_offer_uri(&response.offer),
+        transaction_id: None,
+    })
 }
 
+/// Atomically check the payment limits and reserve the amount.
 async fn reserve_payment(
     config: &Config,
     tracker: &Mutex<PaymentTracker>,
     amount_msat: u64,
-) -> Option<&'static str> {
+) -> Result<(), NwcError> {
     let mut tracker = tracker.lock().await;
     if config.max_amount > 0 && amount_msat > config.max_amount.saturating_mul(1_000) {
-        Some("Payment amount too high.")
+        Err(NwcError::new(QUOTA_EXCEEDED, "Payment amount too high."))
     } else if config.daily_limit > 0
         && tracker.sum_payments().saturating_add(amount_msat)
             > config.daily_limit.saturating_mul(1_000)
     {
-        Some("Daily limit exceeded.")
+        Err(NwcError::new(QUOTA_EXCEEDED, "Daily limit exceeded."))
     } else {
         tracker.add_payment(amount_msat);
-        None
+        Ok(())
     }
+}
+
+/// An NWC error response.
+#[derive(Debug)]
+struct NwcError {
+    code: &'static str,
+    message: String,
+}
+
+impl NwcError {
+    fn new(code: &'static str, message: impl Into<String>) -> Self {
+        NwcError {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+/// The error for an LDK Server call that does not send a payment.
+fn ldk_error(context: &str, error: LdkServerError) -> NwcError {
+    let code = match error.error_code {
+        LdkServerErrorCode::InvalidRequestError => BAD_REQUEST,
+        LdkServerErrorCode::AuthorizationError => RESTRICTED,
+        _ => INTERNAL,
+    };
+    NwcError::new(code, format!("{context}: {}", error.message))
+}
+
+fn success_response(
+    method: Method,
+    result: ResponseResult,
+    config: &Config,
+) -> anyhow::Result<String> {
+    let content = Response {
+        result_type: method,
+        error: None,
+        result: Some(result),
+    };
+    if method == Method::GetInfo {
+        let mut value = serde_json::to_value(&content)?;
+        value["result"]["methods"] = serde_json::to_value(advertised_methods(config))?;
+        Ok(serde_json::to_string(&value)?)
+    } else {
+        Ok(content.as_json())
+    }
+}
+
+fn error_response(result_type: &str, error: NwcError) -> anyhow::Result<String> {
+    let response = nwc321::Response::<Value>::error(result_type, error.code, error.message);
+    Ok(serde_json::to_string(&response)?)
 }
 
 async fn send_nwc_response(
@@ -958,132 +913,199 @@ async fn send_nwc_response(
 }
 
 async fn pay_invoice(
-    ln_invoice: Bolt11Invoice,
+    invoice: Bolt11Invoice,
     amount_msat: Option<u64>,
-    ldk: LdkServerClient,
-    method: Method,
-) -> anyhow::Result<Response> {
-    debug!("paying invoice: {ln_invoice}");
+    config: &Config,
+    tracker: &Mutex<PaymentTracker>,
+    ldk: &LdkServerClient,
+) -> Result<ResponseResult, NwcError> {
+    debug!("paying invoice: {invoice}");
 
-    let res = ldk
+    if invoice.is_expired() {
+        return Err(NwcError::new(BAD_REQUEST, "Invoice has expired."));
+    }
+    let msats = invoice.amount_milli_satoshis().or(amount_msat).unwrap_or(0);
+    if msats == 0 {
+        return Err(NwcError::new(
+            BAD_REQUEST,
+            "An amount is required for an invoice without one.",
+        ));
+    }
+
+    reserve_payment(config, tracker, msats).await?;
+
+    let sent = ldk
         .bolt11_send(Bolt11SendRequest {
-            invoice: ln_invoice.to_string(),
-            amount_msat,
-            route_parameters: Some(default_route_parameters()),
+            invoice: invoice.to_string(),
+            // Only pay the requested amount when the invoice has none, so the
+            // payment never exceeds the reserved amount.
+            amount_msat: invoice.amount_milli_satoshis().is_none().then_some(msats),
+            route_parameters: Some(route_parameters(config.max_fee, None)),
         })
-        .await?;
+        .await
+        .map(|res| res.payment_id);
 
-    let payment = wait_for_payment(&ldk, res.payment_id).await?;
+    let payment = finish_payment(ldk, tracker, msats, sent, false).await?;
 
-    let response = match payment_status(&payment) {
-        Some(PaymentStatus::Succeeded) => {
-            info!("paid invoice: {}", ln_invoice.payment_hash());
+    info!("paid invoice: {}", invoice.payment_hash());
 
-            let preimage = payment_preimage(&payment)
-                .ok_or_else(|| anyhow!("payment succeeded but no preimage was returned"))?;
-            Response {
-                result_type: method,
-                error: None,
-                result: Some(ResponseResult::PayInvoice(PayInvoiceResponse {
-                    preimage,
-                    fees_paid: payment.fee_paid_msat,
-                })),
-            }
-        }
-        Some(PaymentStatus::Failed) => Response {
-            result_type: method,
-            error: Some(NIP47Error {
-                code: ErrorCode::PaymentFailed,
-                message: "Payment failed".to_string(),
-            }),
-            result: None,
-        },
-        _ => Response {
-            result_type: method,
-            error: Some(NIP47Error {
-                code: ErrorCode::PaymentFailed,
-                message: "Payment status remained pending".to_string(),
-            }),
-            result: None,
-        },
-    };
-
-    Ok(response)
+    let preimage = payment_preimage(&payment)
+        .ok_or_else(|| NwcError::new(INTERNAL, "payment succeeded but no preimage was returned"))?;
+    Ok(ResponseResult::PayInvoice(PayInvoiceResponse {
+        preimage,
+        fees_paid: payment.fee_paid_msat,
+    }))
 }
 
 async fn pay_keysend(
-    pubkey: bitcoin::secp256k1::PublicKey,
-    preimage: Option<String>,
-    tlv_records: Vec<KeysendTLVRecord>,
-    amount_msats: u64,
-    ldk: LdkServerClient,
-    method: Method,
-) -> anyhow::Result<Response> {
-    debug!("paying keysend to {pubkey} for {amount_msats}msats");
+    params: PayKeysendRequest,
+    config: &Config,
+    tracker: &Mutex<PaymentTracker>,
+    ldk: &LdkServerClient,
+) -> Result<ResponseResult, NwcError> {
+    let msats = params.amount;
 
-    if !tlv_records.is_empty() {
-        return Ok(Response {
-            result_type: method,
-            error: Some(NIP47Error {
-                code: ErrorCode::NotImplemented,
-                message: "LDK Server spontaneous payments do not support custom TLV records"
-                    .to_string(),
-            }),
-            result: None,
-        });
+    // Validate the request before any budget is reserved. A bad request must
+    // not hold the reserved amount for a day.
+    let pubkey = bitcoin::secp256k1::PublicKey::from_str(&params.pubkey)
+        .map_err(|_| NwcError::new(BAD_REQUEST, format!("Invalid pubkey: {}", params.pubkey)))?;
+    if !params.tlv_records.is_empty() {
+        return Err(NwcError::new(
+            NOT_IMPLEMENTED,
+            "LDK Server spontaneous payments do not support custom TLV records",
+        ));
+    }
+    if params
+        .preimage
+        .as_ref()
+        .is_some_and(|preimage| <[u8; 32]>::from_hex(preimage).is_err())
+    {
+        return Err(NwcError::new(BAD_REQUEST, "Invalid preimage"));
+    }
+    if msats == 0 {
+        return Err(NwcError::new(
+            BAD_REQUEST,
+            "amount must be greater than zero",
+        ));
     }
 
-    let res = ldk
+    reserve_payment(config, tracker, msats).await?;
+
+    debug!("paying keysend to {pubkey} for {msats}msats");
+
+    let sent = ldk
         .spontaneous_send(SpontaneousSendRequest {
-            amount_msat: amount_msats,
+            amount_msat: msats,
             node_id: pubkey.to_string(),
-            route_parameters: Some(default_route_parameters()),
+            route_parameters: Some(route_parameters(config.max_fee, None)),
             custom_tlvs: Vec::new(),
-            preimage,
+            preimage: params.preimage,
         })
-        .await?;
+        .await
+        .map(|res| res.payment_id);
 
-    let payment = wait_for_payment(&ldk, res.payment_id).await?;
+    let payment = finish_payment(ldk, tracker, msats, sent, false).await?;
 
-    let response = match payment_status(&payment) {
-        Some(PaymentStatus::Succeeded) => {
-            info!("paid keysend to {pubkey} for {amount_msats}msats");
+    info!("paid keysend to {pubkey} for {msats}msats");
 
-            let preimage = payment_preimage(&payment)
-                .ok_or_else(|| anyhow!("payment succeeded but no preimage was returned"))?;
-            Response {
-                result_type: method,
-                error: None,
-                result: Some(ResponseResult::PayKeysend(PayKeysendResponse {
-                    preimage,
-                    fees_paid: payment.fee_paid_msat,
-                })),
-            }
-        }
-        Some(PaymentStatus::Failed) => Response {
-            result_type: method,
-            error: Some(NIP47Error {
-                code: ErrorCode::PaymentFailed,
-                message: "Payment failed".to_string(),
-            }),
-            result: None,
-        },
-        _ => Response {
-            result_type: method,
-            error: Some(NIP47Error {
-                code: ErrorCode::PaymentFailed,
-                message: "Payment status remained pending".to_string(),
-            }),
-            result: None,
-        },
-    };
-
-    Ok(response)
+    let preimage = payment_preimage(&payment)
+        .ok_or_else(|| NwcError::new(INTERNAL, "payment succeeded but no preimage was returned"))?;
+    Ok(ResponseResult::PayKeysend(PayKeysendResponse {
+        preimage,
+        fees_paid: payment.fee_paid_msat,
+    }))
 }
 
-fn default_route_parameters() -> RouteParametersConfig {
+/// Wait for a payment that LDK Server was asked to send and return it once
+/// it succeeded. The reserved budget is released only when nothing was paid.
+/// A payment that is still pending, or whose state is not known, keeps its
+/// reservation because it can still succeed.
+async fn finish_payment(
+    ldk: &LdkServerClient,
+    tracker: &Mutex<PaymentTracker>,
+    amount_msat: u64,
+    sent: Result<String, LdkServerError>,
+    fee_limited: bool,
+) -> Result<Payment, NwcError> {
+    let payment_id = match sent {
+        Ok(payment_id) => payment_id,
+        Err(error) => {
+            if is_rejected_before_sending(&error) {
+                tracker.lock().await.remove_payment(amount_msat);
+            }
+            return Err(send_error(&error, fee_limited));
+        }
+    };
+
+    let payment = wait_for_payment(ldk, &payment_id)
+        .await
+        .map_err(|e| NwcError::new(PAYMENT_FAILED, format!("Failed to get payment result: {e}")))?;
+
+    match payment_status(&payment) {
+        Some(PaymentStatus::Succeeded) => Ok(payment),
+        Some(PaymentStatus::Failed) => {
+            tracker.lock().await.remove_payment(amount_msat);
+            Err(NwcError::new(PAYMENT_FAILED, "Payment failed."))
+        }
+        _ => Err(NwcError::new(
+            PAYMENT_FAILED,
+            "Payment is still pending. Check its state later with lookup_invoice.",
+        )),
+    }
+}
+
+/// LDK Server checks and routes a payment before the send call returns, so
+/// these errors mean that nothing was sent. Server and connection errors
+/// are not included: the payment can be in flight even though the call
+/// failed.
+fn is_rejected_before_sending(error: &LdkServerError) -> bool {
+    matches!(
+        error.error_code,
+        LdkServerErrorCode::InvalidRequestError
+            | LdkServerErrorCode::AuthError
+            | LdkServerErrorCode::AuthorizationError
+            | LdkServerErrorCode::LightningError
+    )
+}
+
+/// The error for a payment that LDK Server did not accept. Failures where
+/// nothing was sent get a specific code, so the client knows that.
+/// `fee_limited` is true if the client set a fee limit.
+fn send_error(error: &LdkServerError, fee_limited: bool) -> NwcError {
+    // LDK Server only exposes these ldk-node errors through their message.
+    let message = error.message.to_ascii_lowercase();
+    let code = match error.error_code {
+        LdkServerErrorCode::InvalidRequestError => BAD_REQUEST,
+        LdkServerErrorCode::AuthError => INTERNAL,
+        LdkServerErrorCode::AuthorizationError => RESTRICTED,
+        LdkServerErrorCode::LightningError if message.contains("funds are insufficient") => {
+            INSUFFICIENT_BALANCE
+        }
+        // ldk-node reports a payment that found no route this way.
+        LdkServerErrorCode::LightningError
+            if fee_limited && message.contains("failed to send the given payment") =>
+        {
+            FEE_LIMIT_EXCEEDED
+        }
+        _ => PAYMENT_FAILED,
+    };
+    if code == FEE_LIMIT_EXCEEDED {
+        NwcError::new(code, "No route was found within the fee limit.")
+    } else {
+        NwcError::new(code, format!("Failed to send payment: {}", error.message))
+    }
+}
+
+/// The routing parameters with the fee limit: the configured limit in sats,
+/// lowered to the limit the client requested in msats, if any.
+fn route_parameters(
+    max_fee_sats: u64,
+    requested_max_fee_msat: Option<u64>,
+) -> RouteParametersConfig {
+    let limit = max_fee_sats.saturating_mul(1_000);
+    let limit = requested_max_fee_msat.map_or(limit, |requested| limit.min(requested));
     RouteParametersConfig {
-        max_total_routing_fee_msat: None,
+        max_total_routing_fee_msat: Some(limit),
         max_total_cltv_expiry_delta: DEFAULT_MAX_TOTAL_CLTV_EXPIRY_DELTA,
         max_path_count: DEFAULT_MAX_PATH_COUNT,
         max_channel_saturation_power_of_half: DEFAULT_MAX_CHANNEL_SATURATION_POWER_OF_HALF,
@@ -1108,30 +1130,33 @@ fn ldk_invoice_description(
     }
 }
 
-async fn wait_for_payment(ldk: &LdkServerClient, payment_id: String) -> anyhow::Result<Payment> {
-    let mut last_payment = None;
-    for _ in 0..60 {
+/// Wait until a payment resolves, or until `PAYMENT_TIMEOUT` has passed.
+/// Requests time out after `REQUEST_TIMEOUT`, so this leaves time to answer.
+async fn wait_for_payment(ldk: &LdkServerClient, payment_id: &str) -> anyhow::Result<Payment> {
+    let deadline = Instant::now() + PAYMENT_TIMEOUT;
+    loop {
         let res = ldk
             .get_payment_details(GetPaymentDetailsRequest {
-                payment_id: payment_id.clone(),
+                payment_id: payment_id.to_string(),
             })
             .await?;
-        if let Some(payment) = res.payment {
-            if payment_status(&payment) != Some(PaymentStatus::Pending) {
-                return Ok(payment);
+        let timed_out = Instant::now() >= deadline;
+        match res.payment {
+            Some(payment)
+                if timed_out || payment_status(&payment) != Some(PaymentStatus::Pending) =>
+            {
+                return Ok(payment)
             }
-            last_payment = Some(payment);
+            None if timed_out => return Err(anyhow!("payment {payment_id} was not found")),
+            _ => tokio::time::sleep(Duration::from_secs(1)).await,
         }
-        tokio::time::sleep(Duration::from_secs(1)).await;
     }
-
-    last_payment.ok_or_else(|| anyhow!("payment {payment_id} was not found"))
 }
 
 async fn find_payment_by_hash(
     ldk: &LdkServerClient,
     payment_hash: &str,
-) -> anyhow::Result<Option<Payment>> {
+) -> Result<Option<Payment>, LdkServerError> {
     let mut page_token = None;
     loop {
         let res = ldk
@@ -1214,8 +1239,6 @@ struct Nip47Keys {
     server_key: SecretKey,
     #[serde(serialize_with = "serialize_secret_key")]
     user_key: SecretKey,
-    #[serde(default)]
-    sent_info_content: Option<String>,
 }
 
 fn serialize_secret_key<S>(secret_key: &SecretKey, serializer: S) -> Result<S::Ok, S::Error>
@@ -1233,7 +1256,6 @@ impl Nip47Keys {
         Nip47Keys {
             server_key: server_key.secret_key().clone(),
             user_key: user_key.secret_key().clone(),
-            sent_info_content: None,
         }
     }
 
@@ -1379,6 +1401,93 @@ mod tests {
         assert_eq!(mode & 0o777, 0o600);
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn reads_legacy_key_files_with_sent_info() {
+        let expected = Nip47Keys::generate();
+        let json = serde_json::json!({
+            "server_key": expected.server_key.to_secret_hex(),
+            "user_key": expected.user_key.to_secret_hex(),
+            "sent_info_content": "get_info pay_invoice",
+        });
+        let keys: Nip47Keys = serde_json::from_value(json).unwrap();
+        assert_eq!(keys.server_key, expected.server_key);
+        assert_eq!(keys.user_key, expected.user_key);
+    }
+
+    #[test]
+    fn lowers_fee_limit_to_requested_max_fee() {
+        let limit = |max_fee_sats, requested| {
+            route_parameters(max_fee_sats, requested).max_total_routing_fee_msat
+        };
+        assert_eq!(limit(1_000, None), Some(1_000_000));
+        assert_eq!(limit(1_000, Some(1_500)), Some(1_500));
+        assert_eq!(limit(1_000, Some(2_000_000)), Some(1_000_000));
+        assert_eq!(limit(u64::MAX, None), Some(u64::MAX));
+    }
+
+    #[test]
+    fn classifies_send_errors() {
+        let lightning =
+            |message: &str| LdkServerError::new(LdkServerErrorCode::LightningError, message);
+        let insufficient =
+            lightning("The available funds are insufficient to complete the given operation.");
+        let no_route = lightning("Failed to send the given payment.");
+        let duplicate = lightning("A payment with the given hash has already been initiated.");
+        let invalid = LdkServerError::new(
+            LdkServerErrorCode::InvalidRequestError,
+            "The given invoice is invalid.",
+        );
+        let internal = LdkServerError::new(
+            LdkServerErrorCode::InternalServerError,
+            "Failed to persist.",
+        );
+        let network = LdkServerError::new(LdkServerErrorCode::InternalError, "connection reset");
+
+        assert_eq!(send_error(&insufficient, false).code, INSUFFICIENT_BALANCE);
+        assert_eq!(send_error(&no_route, false).code, PAYMENT_FAILED);
+        assert_eq!(send_error(&no_route, true).code, FEE_LIMIT_EXCEEDED);
+        assert_eq!(send_error(&duplicate, false).code, PAYMENT_FAILED);
+        assert_eq!(send_error(&invalid, false).code, BAD_REQUEST);
+        assert_eq!(send_error(&internal, false).code, PAYMENT_FAILED);
+
+        for error in [&insufficient, &no_route, &duplicate, &invalid] {
+            assert!(is_rejected_before_sending(error), "{error}");
+        }
+        // The payment can be in flight, so its budget stays reserved.
+        assert!(!is_rejected_before_sending(&internal));
+        assert!(!is_rejected_before_sending(&network));
+    }
+
+    #[test]
+    fn tags_multi_responses_with_part_ids() {
+        let keysend = |id: Option<&str>| {
+            RequestParams::PayKeysend(PayKeysendRequest {
+                id: id.map(str::to_string),
+                amount: 1_000,
+                pubkey: "02abc".to_string(),
+                preimage: None,
+                tlv_records: Vec::new(),
+            })
+        };
+        let d = |params: &RequestParams, method| {
+            response_d_tag(params, method).map(|tag| tag.content().unwrap().to_string())
+        };
+
+        assert_eq!(
+            d(&keysend(Some("a")), Method::PayKeysend),
+            Some("a".to_string())
+        );
+        assert_eq!(d(&keysend(None), Method::PayKeysend), None);
+        assert_eq!(
+            d(&keysend(Some("a")), Method::MultiPayKeysend),
+            Some("a".to_string())
+        );
+        assert_eq!(
+            d(&keysend(None), Method::MultiPayKeysend),
+            Some("02abc".to_string())
+        );
     }
 
     #[test]

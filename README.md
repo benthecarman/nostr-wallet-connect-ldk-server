@@ -20,6 +20,10 @@ You may need to use a tool to turn the uri into a QR code.
 
 `--macaroon` may be used instead of `--macaroon-file`. Use `--recv-only` to advertise only receive-side NWC methods.
 
+Outgoing payments use a maximum routing fee of 1,000 satoshis by default. Set a
+different limit with `--max-fee <SATS>`. The NWC-321 `pay` method can lower it
+with its `max_fee` parameter.
+
 ## Macaroon permissions
 
 Do not use `admin.macaroon`. It gives full control of your node. Create a

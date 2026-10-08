@@ -26,6 +26,8 @@ pub struct PayRequest {
     pub payment: String,
     pub amount: Option<u64>,
     pub payer_note: Option<String>,
+    /// Maximum routing fee, in msats
+    pub max_fee: Option<u64>,
     #[allow(dead_code)]
     pub metadata: Option<Value>,
 }
@@ -287,7 +289,7 @@ fn map_parse_error(error: ParseError) -> RequestError {
 
 #[derive(Debug, Serialize)]
 pub struct Response<T> {
-    pub result_type: &'static str,
+    pub result_type: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<ResponseError>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -295,21 +297,21 @@ pub struct Response<T> {
 }
 
 impl<T> Response<T> {
-    pub fn success(result_type: &'static str, result: T) -> Self {
+    pub fn success(result_type: impl Into<String>, result: T) -> Self {
         Self {
-            result_type,
+            result_type: result_type.into(),
             error: None,
             result: Some(result),
         }
     }
 
     pub fn error(
-        result_type: &'static str,
+        result_type: impl Into<String>,
         code: &'static str,
         message: impl Into<String>,
     ) -> Self {
         Self {
-            result_type,
+            result_type: result_type.into(),
             error: Some(ResponseError {
                 code,
                 message: message.into(),
@@ -380,6 +382,7 @@ mod tests {
             payment,
             amount,
             payer_note: None,
+            max_fee: None,
             metadata: None,
         }
     }
