@@ -12,13 +12,27 @@ cargo install --path .
 ## Usage
 
 ```bash
-nostr-wallet-connect-ldk --relay wss://relay.damus.io --ldk-server-url 127.0.0.1:3000 --macaroon-file ~/.ldk-server/bitcoin/macaroons/admin.macaroon --tls-cert-file ~/.ldk-server/tls.crt
+nostr-wallet-connect-ldk --relay wss://relay.damus.io --ldk-server-url 127.0.0.1:3536 --macaroon-file ~/.ldk-server/bitcoin/macaroons/nwc.macaroon --tls-cert-file ~/.ldk-server/tls.crt
 ```
 
 This will print a wallet connect uri to the console. Scan this with your wallet connect enabled wallet.
 You may need to use a tool to turn the uri into a QR code.
 
 `--macaroon` may be used instead of `--macaroon-file`. Use `--recv-only` to advertise only receive-side NWC methods.
+
+## Macaroon permissions
+
+Do not use `admin.macaroon`. It gives full control of your node. Create a
+macaroon that has only the permissions this tool needs:
+
+```bash
+ldk-server-cli create-macaroon nwc --permissions node:read invoices:create payments:read payments:send
+```
+
+Save the `token` field of the output to `~/.ldk-server/bitcoin/macaroons/nwc.macaroon`, or
+pass it with `--macaroon`.
+
+For a receive-only setup with `--recv-only`, leave out `payments:send`.
 
 ## BIP-321 payments
 

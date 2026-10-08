@@ -7,6 +7,7 @@ use bitcoin::hashes::hex::FromHex;
 use bitcoin::hashes::Hash;
 use clap::Parser;
 use ldk_server_client::client::LdkServerClient;
+use ldk_server_client::error::LdkServerErrorCode;
 use ldk_server_client::ldk_server_grpc::api::{
     Bolt11ReceiveRequest, Bolt11SendRequest, Bolt12ReceiveRequest, Bolt12SendRequest,
     GetBalancesRequest, GetNodeInfoRequest, GetPaymentDetailsRequest, ListPaymentsRequest,
@@ -25,6 +26,7 @@ use ldk_server_client::{
 use lightning_invoice::{Bolt11Invoice, Bolt11InvoiceDescriptionRef};
 use log::{debug, error, info};
 use nostr::nips::nip04;
+use nostr::nips::nip44;
 use nostr::nips::nip47::*;
 use nostr::{
     Event, EventBuilder, EventId, Filter, JsonUtil, Keys, Kind, SecretKey, Tag, Timestamp,
@@ -32,14 +34,14 @@ use nostr::{
 use nostr_sdk::{Client, RelayPoolNotification};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{create_dir_all, read, File, OpenOptions};
 use std::io::{BufReader, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::{oneshot, Mutex, RwLock};
 use tokio::{select, spawn};
@@ -47,6 +49,9 @@ use tokio::{select, spawn};
 mod config;
 mod nwc321;
 mod payments;
+
+/// How long handled request IDs are remembered. Older requests are dropped.
+const REPLAY_WINDOW_SECONDS: u64 = 24 * 60 * 60;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -59,12 +64,15 @@ async fn main() -> anyhow::Result<()> {
         .map_err(|e| anyhow!("failed to create LDK Server client: {e}"))?;
 
     if !config.recv_only() {
-        let node_info = ldk_client
-            .get_node_info(GetNodeInfoRequest {})
-            .await
-            .map_err(|e| anyhow!("failed to get LDK Server node info: {e}"))?;
-
-        info!("Connected to LDK Server: {}", node_info.node_id);
+        // get_node_info needs the node:read permission. A least-privilege
+        // macaroon may not have it, so do not fail startup over it.
+        match ldk_client.get_node_info(GetNodeInfoRequest {}).await {
+            Ok(node_info) => info!("Connected to LDK Server: {}", node_info.node_id),
+            Err(e) if e.error_code == LdkServerErrorCode::AuthorizationError => {
+                info!("Connected to LDK Server (get_node_info not permitted: {e})")
+            }
+            Err(e) => return Err(anyhow!("failed to get LDK Server node info: {e}")),
+        }
     } else {
         info!("Connected to LDK Server")
     }
@@ -75,7 +83,10 @@ async fn main() -> anyhow::Result<()> {
         keys.user_key.clone(),
         None,
     );
-    info!("\n{uri}\n");
+    // Print the URI directly to the terminal, not through the logging
+    // framework. The URI holds a secret and must not go to log appenders
+    // or aggregators.
+    println!("\n{uri}\n");
 
     debug!("server pubkey: {}", keys.user_keys().public_key());
 
@@ -137,6 +148,9 @@ async fn event_loop(
     active_requests: Arc<RwLock<HashSet<EventId>>>,
 ) -> anyhow::Result<()> {
     let tracker = Arc::new(Mutex::new(PaymentTracker::new()));
+    // Event IDs that were already processed. A relay can deliver the same
+    // request more than once, and a replayed payment request would pay again.
+    let handled_events = Arc::new(Mutex::new(HashMap::<EventId, Instant>::new()));
     // loop in case we get disconnected
     loop {
         let client = Client::new(keys.server_keys());
@@ -185,6 +199,30 @@ async fn event_loop(
                                 && event.pubkey == keys.user_keys().public_key()
                                 && event.verify().is_ok()
                             {
+                                // Drop events older than the replay window. A
+                                // newer event that was processed before is in
+                                // the handled-events cache below, so an old
+                                // event can only be a replay or a backdated
+                                // event.
+                                let cutoff = Timestamp::now()
+                                    .as_secs()
+                                    .saturating_sub(REPLAY_WINDOW_SECONDS);
+                                if event.created_at.as_secs() < cutoff {
+                                    debug!("Ignoring old event: {}", event.id);
+                                    continue;
+                                }
+
+                                // Drop events that were handled before.
+                                let mut handled = handled_events.lock().await;
+                                handled.retain(|_, seen_at| {
+                                    seen_at.elapsed() < Duration::from_secs(REPLAY_WINDOW_SECONDS)
+                                });
+                                if handled.insert(event.id, Instant::now()).is_some() {
+                                    debug!("Ignoring already handled event: {}", event.id);
+                                    continue;
+                                }
+                                drop(handled);
+
                                 debug!("Received event!");
                                 let active_requests = active_requests.clone();
                                 let keys = keys.clone();
@@ -235,6 +273,42 @@ async fn event_loop(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Encryption {
+    Nip04,
+    Nip44,
+}
+
+/// Decrypt a request and detect its encryption scheme. NIP-04 payloads
+/// contain "?iv="; anything else is treated as NIP-44 v2.
+fn decrypt_request_content(
+    keys: &Nip47Keys,
+    content: &str,
+) -> anyhow::Result<(String, Encryption)> {
+    let user_pubkey = keys.user_keys().public_key();
+    if content.contains("?iv=") {
+        let decrypted = nip04::decrypt(&keys.server_key, &user_pubkey, content)?;
+        Ok((decrypted, Encryption::Nip04))
+    } else {
+        let decrypted = nip44::decrypt(&keys.server_key, &user_pubkey, content)?;
+        Ok((decrypted, Encryption::Nip44))
+    }
+}
+
+/// Encrypt a response with the same scheme that the request used.
+fn encrypt_content(scheme: Encryption, keys: &Nip47Keys, content: &str) -> anyhow::Result<String> {
+    let user_pubkey = keys.user_keys().public_key();
+    match scheme {
+        Encryption::Nip04 => Ok(nip04::encrypt(&keys.server_key, &user_pubkey, content)?),
+        Encryption::Nip44 => Ok(nip44::encrypt(
+            &keys.server_key,
+            &user_pubkey,
+            content,
+            nip44::Version::V2,
+        )?),
+    }
+}
+
 async fn handle_nwc_request(
     event: Event,
     keys: Nip47Keys,
@@ -243,11 +317,7 @@ async fn handle_nwc_request(
     tracker: Arc<Mutex<PaymentTracker>>,
     ldk: LdkServerClient,
 ) -> anyhow::Result<()> {
-    let decrypted = nip04::decrypt(
-        &keys.server_key,
-        &keys.user_keys().public_key(),
-        &event.content,
-    )?;
+    let (decrypted, scheme) = decrypt_request_content(&keys, &event.content)?;
 
     let raw: Value = serde_json::from_str(&decrypted)?;
     if let Some(method) = raw.get("method").and_then(Value::as_str).map(str::to_owned) {
@@ -270,12 +340,15 @@ async fn handle_nwc_request(
                         &keys,
                         client,
                         None,
+                        scheme,
                     )
                     .await;
                 }
             };
-            return handle_nwc321_request(request, &event, &keys, &config, client, tracker, ldk)
-                .await;
+            return handle_nwc321_request(
+                request, &event, &keys, &config, client, tracker, ldk, scheme,
+            )
+            .await;
         }
     }
 
@@ -296,7 +369,7 @@ async fn handle_nwc_request(
                 let event = event.clone();
                 spawn(async move {
                     handle_nwc_params(
-                        params, req.method, &event, &keys, &config, &client, tracker, ldk,
+                        params, req.method, &event, &keys, &config, &client, tracker, ldk, scheme,
                     )
                     .await
                 })
@@ -316,7 +389,7 @@ async fn handle_nwc_request(
                 let event = event.clone();
                 spawn(async move {
                     handle_nwc_params(
-                        params, req.method, &event, &keys, &config, &client, tracker, ldk,
+                        params, req.method, &event, &keys, &config, &client, tracker, ldk, scheme,
                     )
                     .await
                 })
@@ -327,7 +400,7 @@ async fn handle_nwc_request(
         }
         params => {
             handle_nwc_params(
-                params, req.method, &event, &keys, &config, client, tracker, ldk,
+                params, req.method, &event, &keys, &config, client, tracker, ldk, scheme,
             )
             .await
         }
@@ -343,6 +416,7 @@ async fn handle_nwc_params(
     client: &Client,
     tracker: Arc<Mutex<PaymentTracker>>,
     ldk: LdkServerClient,
+    scheme: Encryption,
 ) -> anyhow::Result<()> {
     let mut d_tag: Option<Tag> = None;
 
@@ -419,6 +493,10 @@ async fn handle_nwc_params(
                 d_tag = params.id.map(Tag::identifier);
 
                 let msats = params.amount;
+                // Validate the pubkey before any budget is reserved. A bad
+                // pubkey must not hold the reserved amount for a day.
+                let pubkey = bitcoin::secp256k1::PublicKey::from_str(&params.pubkey)
+                    .map_err(|_| anyhow!("Invalid pubkey: {}", params.pubkey))?;
                 // Atomically check limits and reserve the amount
                 let error_msg = {
                     let mut tracker_guard = tracker.lock().await;
@@ -437,7 +515,6 @@ async fn handle_nwc_params(
                 // verify amount, convert to msats
                 match error_msg {
                     None => {
-                        let pubkey = bitcoin::secp256k1::PublicKey::from_str(&params.pubkey)?;
                         match pay_keysend(
                             pubkey,
                             params.preimage,
@@ -633,7 +710,7 @@ async fn handle_nwc_params(
         content.as_json()
     };
 
-    send_nwc_response(content_json, event, keys, client, d_tag).await
+    send_nwc_response(content_json, event, keys, client, d_tag, scheme).await
 }
 
 async fn handle_nwc321_request(
@@ -644,6 +721,7 @@ async fn handle_nwc321_request(
     client: &Client,
     tracker: Arc<Mutex<PaymentTracker>>,
     ldk: LdkServerClient,
+    scheme: Encryption,
 ) -> anyhow::Result<()> {
     let content = match request {
         nwc321::Request::Pay(request) => {
@@ -654,7 +732,7 @@ async fn handle_nwc321_request(
         }
     };
 
-    send_nwc_response(content, event, keys, client, None).await
+    send_nwc_response(content, event, keys, client, None, scheme).await
 }
 
 async fn handle_nwc321_pay(
@@ -861,8 +939,9 @@ async fn send_nwc_response(
     keys: &Nip47Keys,
     client: &Client,
     d_tag: Option<Tag>,
+    scheme: Encryption,
 ) -> anyhow::Result<()> {
-    let encrypted = nip04::encrypt(&keys.server_key, &keys.user_keys().public_key(), content)?;
+    let encrypted = encrypt_content(scheme, keys, &content)?;
     let p_tag = Tag::public_key(event.pubkey);
     let e_tag = Tag::event(event.id);
     let tags = match d_tag {
@@ -1171,12 +1250,22 @@ fn get_keys(keys_file: &str) -> Nip47Keys {
     let path = Path::new(keys_file);
     match File::open(path) {
         Ok(file) => {
+            warn_on_permissive_keys_file(keys_file, &file);
             let reader = BufReader::new(file);
             serde_json::from_reader(reader).expect("Could not parse JSON")
         }
         Err(_) => {
             let keys = Nip47Keys::generate();
             write_keys(keys, path)
+        }
+    }
+}
+
+// The keys file holds the full NWC secret. Warn if other users can read it.
+fn warn_on_permissive_keys_file(keys_file: &str, file: &File) {
+    if let Ok(metadata) = file.metadata() {
+        if metadata.mode() & 0o077 != 0 {
+            error!("{keys_file} is readable by other users; run: chmod 600 {keys_file}");
         }
     }
 }
@@ -1246,6 +1335,51 @@ fn check_nwc_permissions(config: &Config, method: Method) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detects_request_encryption_scheme() {
+        let keys = Nip47Keys::generate();
+        let user_pubkey = keys.user_keys().public_key();
+        let content = r#"{"method":"get_balance","params":{}}"#;
+
+        let encrypted = nip04::encrypt(&keys.server_key, &user_pubkey, content).unwrap();
+        let (decrypted, scheme) = decrypt_request_content(&keys, &encrypted).unwrap();
+        assert_eq!(decrypted, content);
+        assert_eq!(scheme, Encryption::Nip04);
+
+        let encrypted =
+            nip44::encrypt(&keys.server_key, &user_pubkey, content, nip44::Version::V2).unwrap();
+        let (decrypted, scheme) = decrypt_request_content(&keys, &encrypted).unwrap();
+        assert_eq!(decrypted, content);
+        assert_eq!(scheme, Encryption::Nip44);
+    }
+
+    #[test]
+    fn encrypts_responses_with_the_request_scheme() {
+        let keys = Nip47Keys::generate();
+        let content = r#"{"result_type":"get_balance"}"#;
+
+        for scheme in [Encryption::Nip04, Encryption::Nip44] {
+            let encrypted = encrypt_content(scheme, &keys, content).unwrap();
+            let (decrypted, detected) = decrypt_request_content(&keys, &encrypted).unwrap();
+            assert_eq!(decrypted, content);
+            assert_eq!(detected, scheme);
+        }
+    }
+
+    #[test]
+    fn writes_keys_file_with_owner_only_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("nwc-keys-test-{}", std::process::id()));
+        let path = dir.join("keys.json");
+        write_keys(Nip47Keys::generate(), &path);
+
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn advertises_nwc321_methods_according_to_permissions() {

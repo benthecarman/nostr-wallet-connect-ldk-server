@@ -16,7 +16,7 @@ pub struct Config {
     /// Max payment amount per day, in satoshis
     #[clap(default_value_t = 100_000, long)]
     pub daily_limit: u64,
-    #[clap(default_value_t = String::from("127.0.0.1:3000"), long)]
+    #[clap(default_value_t = String::from("127.0.0.1:3536"), long)]
     /// Base URL of the LDK Server gRPC endpoint, without scheme
     pub ldk_server_url: String,
     #[clap(long)]
