@@ -16,8 +16,8 @@ use ldk_server_client::ldk_server_grpc::api::{
 use ldk_server_client::ldk_server_grpc::types::bolt11_invoice_description;
 use ldk_server_client::ldk_server_grpc::types::payment_kind;
 use ldk_server_client::ldk_server_grpc::types::{
-    Bolt11InvoiceDescription as LdkBolt11InvoiceDescription, Network as LdkNetwork, Payment,
-    PaymentStatus, RouteParametersConfig,
+    Bolt11InvoiceDescription as LdkBolt11InvoiceDescription, CustomTlvRecord,
+    Network as LdkNetwork, Payment, PaymentStatus, RouteParametersConfig,
 };
 use ldk_server_client::{
     DEFAULT_MAX_CHANNEL_SATURATION_POWER_OF_HALF, DEFAULT_MAX_PATH_COUNT,
@@ -986,12 +986,7 @@ async fn pay_keysend(
     // not hold the reserved amount for a day.
     let pubkey = bitcoin::secp256k1::PublicKey::from_str(&params.pubkey)
         .map_err(|_| NwcError::new(BAD_REQUEST, format!("Invalid pubkey: {}", params.pubkey)))?;
-    if !params.tlv_records.is_empty() {
-        return Err(NwcError::new(
-            NOT_IMPLEMENTED,
-            "LDK Server spontaneous payments do not support custom TLV records",
-        ));
-    }
+    let custom_tlvs = custom_tlv_records(params.tlv_records)?;
     if params
         .preimage
         .as_ref()
@@ -1022,7 +1017,7 @@ async fn pay_keysend(
             amount_msat: msats,
             node_id: pubkey.to_string(),
             route_parameters: Some(route_parameters(config.max_fee, None)),
-            custom_tlvs: Vec::new(),
+            custom_tlvs,
             preimage: params.preimage,
         })
         .await
@@ -1038,6 +1033,39 @@ async fn pay_keysend(
         preimage,
         fees_paid: payment.fee_paid_msat,
     }))
+}
+
+/// Convert NWC keysend TLV records for LDK Server. LDK only accepts unique
+/// types in the custom range, at or above 2^16.
+fn custom_tlv_records(records: Vec<KeysendTLVRecord>) -> Result<Vec<CustomTlvRecord>, NwcError> {
+    let mut types = HashSet::new();
+    records
+        .into_iter()
+        .map(|record| {
+            if record.tlv_type < 1 << 16 {
+                return Err(NwcError::new(
+                    BAD_REQUEST,
+                    format!("TLV type {} is not a custom type", record.tlv_type),
+                ));
+            }
+            if !types.insert(record.tlv_type) {
+                return Err(NwcError::new(
+                    BAD_REQUEST,
+                    format!("Duplicate TLV type {}", record.tlv_type),
+                ));
+            }
+            let value = hex::decode(&record.value).map_err(|_| {
+                NwcError::new(
+                    BAD_REQUEST,
+                    format!("TLV value for type {} is not hex", record.tlv_type),
+                )
+            })?;
+            Ok(CustomTlvRecord {
+                type_num: record.tlv_type,
+                value: value.into(),
+            })
+        })
+        .collect()
 }
 
 /// Wait for a payment that LDK Server was asked to send and return it once
@@ -1132,6 +1160,9 @@ fn send_error(error: &LdkServerError, fee_limited: bool) -> NwcError {
         LdkServerErrorCode::LightningError if message.contains("funds are insufficient") => {
             INSUFFICIENT_BALANCE
         }
+        // ldk-node also refuses TLV types that the protocol has since
+        // standardized, such as the keysend preimage type.
+        LdkServerErrorCode::LightningError if message.contains("custom tlvs") => BAD_REQUEST,
         // ldk-node reports a payment that found no route this way.
         LdkServerErrorCode::LightningError
             if fee_limited && message.contains("failed to send the given payment") =>
@@ -1503,6 +1534,9 @@ mod tests {
         assert_eq!(send_error(&invalid, false).code, BAD_REQUEST);
         assert_eq!(send_error(&internal, false).code, PAYMENT_FAILED);
 
+        let bad_tlvs = lightning("Failed to construct payment with custom TLVs.");
+        assert_eq!(send_error(&bad_tlvs, false).code, BAD_REQUEST);
+
         assert!(is_existing_payment(&duplicate));
         for error in [&insufficient, &no_route, &invalid, &internal] {
             assert!(!is_existing_payment(error), "{error}");
@@ -1514,6 +1548,30 @@ mod tests {
         // The payment can be in flight, so its budget stays reserved.
         assert!(!is_rejected_before_sending(&internal));
         assert!(!is_rejected_before_sending(&network));
+    }
+
+    #[test]
+    fn converts_keysend_tlv_records() {
+        let record = |tlv_type, value: &str| KeysendTLVRecord {
+            tlv_type,
+            value: value.to_string(),
+        };
+
+        let records =
+            custom_tlv_records(vec![record(696969, "0102"), record(1 << 16, "")]).unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].type_num, 696969);
+        assert_eq!(records[0].value.as_ref(), &[1, 2]);
+        assert_eq!(records[1].type_num, 1 << 16);
+        assert!(records[1].value.is_empty());
+
+        let code = |records| custom_tlv_records(records).unwrap_err().code;
+        assert_eq!(code(vec![record(7, "00")]), BAD_REQUEST);
+        assert_eq!(code(vec![record(696969, "zz")]), BAD_REQUEST);
+        assert_eq!(
+            code(vec![record(696969, "00"), record(696969, "01")]),
+            BAD_REQUEST
+        );
     }
 
     #[test]
