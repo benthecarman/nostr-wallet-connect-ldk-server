@@ -17,7 +17,7 @@ use ldk_server_client::ldk_server_grpc::types::bolt11_invoice_description;
 use ldk_server_client::ldk_server_grpc::types::payment_kind;
 use ldk_server_client::ldk_server_grpc::types::{
     Bolt11InvoiceDescription as LdkBolt11InvoiceDescription, CustomTlvRecord,
-    Network as LdkNetwork, Payment, PaymentStatus, RouteParametersConfig,
+    Network as LdkNetwork, Payment, PaymentDirection, PaymentStatus, RouteParametersConfig,
 };
 use ldk_server_client::{
     DEFAULT_MAX_CHANNEL_SATURATION_POWER_OF_HALF, DEFAULT_MAX_PATH_COUNT,
@@ -625,6 +625,18 @@ async fn lookup_invoice(
 
     info!("Looked up payment: {}", res.payment_id);
 
+    Ok(ResponseResult::LookupInvoice(lookup_invoice_response(
+        &res,
+        &payment_hash,
+        invoice,
+    )))
+}
+
+fn lookup_invoice_response(
+    res: &Payment,
+    payment_hash: &[u8],
+    invoice: Option<Bolt11Invoice>,
+) -> LookupInvoiceResponse {
     let (description, description_hash) = match invoice {
         Some(ref inv) => match inv.description() {
             Bolt11InvoiceDescriptionRef::Direct(desc) => (Some(desc.to_string()), None),
@@ -633,9 +645,12 @@ async fn lookup_invoice(
         None => (None, None),
     };
 
-    let preimage = payment_preimage(&res);
+    let preimage = payment_preimage(res);
+    let status = payment_status(res);
+    let transaction_type = payment_transaction_type(res);
+    let state = status.map(payment_transaction_state);
 
-    let settled_at = if payment_status(&res) == Some(PaymentStatus::Succeeded) {
+    let settled_at = if status == Some(PaymentStatus::Succeeded) {
         Some(res.latest_update_timestamp)
     } else {
         None
@@ -645,9 +660,9 @@ async fn lookup_invoice(
         Timestamp::from_secs(inv.duration_since_epoch().as_secs() + inv.expiry_time().as_secs())
     });
 
-    Ok(ResponseResult::LookupInvoice(LookupInvoiceResponse {
-        transaction_type: None,
-        state: None,
+    LookupInvoiceResponse {
+        transaction_type,
+        state,
         invoice: invoice.map(|inv| inv.to_string()),
         description,
         description_hash,
@@ -659,7 +674,7 @@ async fn lookup_invoice(
         expires_at,
         settled_at: settled_at.map(Timestamp::from_secs),
         metadata: None,
-    }))
+    }
 }
 
 async fn handle_nwc321_request(
@@ -1292,6 +1307,22 @@ fn payment_status(payment: &Payment) -> Option<PaymentStatus> {
     PaymentStatus::from_i32(payment.status)
 }
 
+fn payment_transaction_type(payment: &Payment) -> Option<TransactionType> {
+    match PaymentDirection::from_i32(payment.direction) {
+        Some(PaymentDirection::Inbound) => Some(TransactionType::Incoming),
+        Some(PaymentDirection::Outbound) => Some(TransactionType::Outgoing),
+        None => None,
+    }
+}
+
+fn payment_transaction_state(status: PaymentStatus) -> TransactionState {
+    match status {
+        PaymentStatus::Pending => TransactionState::Pending,
+        PaymentStatus::Succeeded => TransactionState::Settled,
+        PaymentStatus::Failed => TransactionState::Failed,
+    }
+}
+
 fn bitcoin_network(network: i32) -> Option<bitcoin::Network> {
     match LdkNetwork::from_i32(network) {
         Some(LdkNetwork::Bitcoin) => Some(bitcoin::Network::Bitcoin),
@@ -1617,5 +1648,64 @@ mod tests {
         let advertised = advertised_methods(&recv_only);
         assert!(!advertised.contains(&nwc321::PAY_METHOD.to_string()));
         assert!(advertised.contains(&nwc321::RECEIVE_METHOD.to_string()));
+    }
+
+    #[test]
+    fn lookup_invoice_response_sets_direction_and_state() {
+        let make_payment = |direction: PaymentDirection, status: PaymentStatus| Payment {
+            payment_id: "01".repeat(32),
+            kind: None,
+            amount_msat: Some(1_000),
+            fee_paid_msat: Some(5),
+            direction: direction as i32,
+            status: status as i32,
+            latest_update_timestamp: 1_700_000_000,
+        };
+        let hash = [0xab; 32];
+
+        let incoming_settled = lookup_invoice_response(
+            &make_payment(PaymentDirection::Inbound, PaymentStatus::Succeeded),
+            &hash,
+            None,
+        );
+        assert_eq!(
+            incoming_settled.transaction_type,
+            Some(TransactionType::Incoming)
+        );
+        assert_eq!(incoming_settled.state, Some(TransactionState::Settled));
+        assert_eq!(
+            incoming_settled.settled_at,
+            Some(Timestamp::from_secs(1_700_000_000))
+        );
+        let serialized = serde_json::to_value(&incoming_settled).unwrap();
+        assert_eq!(serialized["type"], "incoming");
+        assert_eq!(serialized["state"], "settled");
+
+        let incoming_pending = lookup_invoice_response(
+            &make_payment(PaymentDirection::Inbound, PaymentStatus::Pending),
+            &hash,
+            None,
+        );
+        assert_eq!(
+            incoming_pending.transaction_type,
+            Some(TransactionType::Incoming)
+        );
+        assert_eq!(incoming_pending.state, Some(TransactionState::Pending));
+        assert_eq!(incoming_pending.settled_at, None);
+
+        let outgoing_failed = lookup_invoice_response(
+            &make_payment(PaymentDirection::Outbound, PaymentStatus::Failed),
+            &hash,
+            None,
+        );
+        assert_eq!(
+            outgoing_failed.transaction_type,
+            Some(TransactionType::Outgoing)
+        );
+        assert_eq!(outgoing_failed.state, Some(TransactionState::Failed));
+        assert_eq!(outgoing_failed.settled_at, None);
+        let serialized = serde_json::to_value(&outgoing_failed).unwrap();
+        assert_eq!(serialized["type"], "outgoing");
+        assert_eq!(serialized["state"], "failed");
     }
 }
